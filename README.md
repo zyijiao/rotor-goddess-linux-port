@@ -146,8 +146,9 @@ rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 
 # 2. 更新 CHANGELOG.md，状态变化同步 STATUS.md
 
-# 3. 测试 + 构建
+# 3. 测试 + 构建（先清 build/，原因见下）
 pytest
+rm -rf build/
 pip wheel . -w distN --no-deps
 
 # 4. 提交 + 打 tag
@@ -164,3 +165,28 @@ git rm -r distN-1
 
 > **仓库只保留当前版本的构建产物。** 历史 wheel 一律看 GitHub Releases，
 > 不要在仓库里堆积 `dist10/ dist11/ dist12/ …`。
+
+### 构建产物的处理
+
+仓库里有两个构建相关目录，性质不同：
+
+| 目录 | 是什么 | 能否随时删除 |
+|---|---|---|
+| `distN/` | 打包出来的 wheel，发版用 | 发版并上传 Release 后即可删 |
+| `build/` | setuptools 的**中间产物**（`build/lib/` 是源码副本） | **可以**，下次构建自动重建 |
+
+**`build/` 只叠加、不清理。** 构建时它会把新文件覆盖进去，但**从不删除**源端已删掉的文件：
+
+```text
+rotor_goddess/old_module.py            ← 你删了
+build/lib/rotor_goddess/old_module.py  ← 它还在
+                ↓
+        wheel 里可能带上这个僵尸文件
+```
+
+所以发版前执行 `rm -rf build/` 是一次**干净重建**，避免残留文件混进 wheel。
+平时改代码、跑测试完全用不到 `build/`，删不删都不影响运行。
+
+> 长期建议：`build/` 本不该进版本控制。若日后要彻底摆脱，可执行
+> `git rm -r --cached build/` 并把它加入 `.gitignore`（文件仍留在磁盘上）。
+> 当前保持原样，不做处理。
