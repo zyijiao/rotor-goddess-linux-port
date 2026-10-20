@@ -1,3 +1,10 @@
+> **⚠️ 归档材料（2026-07-25）— 结论有时效**
+>
+> 同类工具调研：LinkFinder / jsluice / Katana / Playwright / CDP / Source Map。
+> 方法论仍适用；文中对「本工具当前不支持 X」的对比可能已过时。
+
+---
+
 # 前端路由、API endpoint、Source Map 与动态请求发现工具调研
 
 调研日期：2026-07-25  

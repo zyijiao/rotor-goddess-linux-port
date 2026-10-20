@@ -1,3 +1,12 @@
+> **⚠️ 归档材料 — 不再更新**
+>
+> 外部评审线程的原始记录（13 条质疑 + 4 轮工程师反馈）。
+> 其中部分条目**已在 post11 / post12 或更早版本修复**。
+> 当前状态以 [`../STATUS.md`](../STATUS.md) 为准。
+> 保留原因：推理过程与边界讨论仍有参考价值。
+
+---
+
 # Post9 Follow-ups
 
 Status: recorded from an external model's review of a real scan. These are

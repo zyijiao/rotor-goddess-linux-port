@@ -1,32 +1,49 @@
 # Rotor Goddess Linux
 
-这是根据 Rotor Goddess 1.2.6 的配置格式、静态常量和逆向行为模型编写的 Linux 兼容实现。它不是原始 Cython 源码的逐行反编译产物。
+根据 Rotor Goddess 1.2.6 的配置格式、静态常量和逆向行为模型编写的 **Linux 兼容实现**。
+不是原始 Cython 源码的逐行反编译产物。
 
-## 当前能力
+当前版本：`1.3.0`
 
-- 单 URL 与批量 URL 扫描
-- 兼容原版 `--cer`、`--time`、`--url`、`--proxy`、`--sleep`、`--scan` 参数语义
-- HTML/JavaScript URL、接口、参数和 source map 提取
-- 有界递归 JavaScript 资产队列，支持父 JS 相对路径、动态 import 和常见 Webpack chunk 映射
-- 同域范围控制、并发请求、状态码/长度/重复页面过滤
-- 常见凭据泄露、云密钥、SQL 报错、SSRF 参数、上传/登录/API 威胁匹配
-- CMS/服务器指纹、JSON 与 HTML 报告
-- `--discover` 路径证据提取、有界候选生成、404基线识别和验证后回扫
-- 可选 Playwright 动态收集 script/fetch/XHR/frame，并只读枚举 Vue Router 运行时路由
-- 调用同源 Go `wxapkg` Linux 二进制解包小程序包
+---
+
+## 能力边界（先看这段）
+
+这是**前端路由 / API 发现**工具，不是漏洞扫描器。使用前请明确它的边界：
+
+| 能做 | 不能做 |
+|---|---|
+| 从 HTML / JS 提取路由、接口、参数、baseURL | 主动打漏洞（默认无 SQL 探测，`--active` 才开） |
+| 对候选 URL 做**有界**的 GET/HEAD 基线验证 | **探测 POST / 登录类接口**（见下） |
+| Playwright 动态采集真实请求 | 自动跟进 JS 里出现的**外域 / 内网 IP**（只标注） |
+| 从 source map 还原源码再提取 | 绕 WAF / 过验证码 / 携带登录态 |
+| 识别前端暴露的密钥、内网 IP、私钥 | 脱壳、二进制逆向 |
+
+### 关于 POST 接口：只记录，不探测
+
+工具只发 **GET / HEAD**。从 JS 里提取到的 POST 接口会进入报告作为**证据**，
+但不会自动探测——因为没有请求体，GET 一下只会得到 404。
+
+**这是已知的能力边界，不是 bug。**
+
+判断方法：如果报告 `entry_status` 为 `no_evidence`，且目标是个纯 POST 的接口服务
+（例如 `POST /VersionCheck` 这类），那不是"目标没东西"，而是**工具探不了**。
+此时应改用：手工接口清单 / 从客户端 APK 或 JS 还原接口约定 / 带请求体的专用测试。
+
+---
 
 ## 安装
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install ./rotor_goddess_linux-1.2.6.post10-py3-none-manylinux_2_17_x86_64.whl
+pip install ./rotor_goddess_linux-1.3.0-py3-none-manylinux_2_17_x86_64.whl
 ```
 
 可选功能：
 
 ```bash
-pip install './rotor_goddess_linux-1.2.6.post10-py3-none-manylinux_2_17_x86_64.whl[dynamic,ai]'
+pip install './rotor_goddess_linux-1.3.0-py3-none-manylinux_2_17_x86_64.whl[dynamic,ai]'
 playwright install firefox
 ```
 
@@ -51,15 +68,26 @@ rotor-goddess https://example.test \
   --discover-max-probes 150
 ```
 
-发现模式会保留 JS 片段来源，并区分应用挂载路径、Vue 页面路由、API 客户端 baseURL 和 endpoint。同一客户端实例的 baseURL 与调用 endpoint 会直接组合；可信 API 前缀也可与明显的后端路径形态进行受控推断，普通页面路由不会成为 API 前缀。
+发现模式会保留 JS 片段来源，并区分应用挂载路径、Vue 页面路由、API 客户端 baseURL 和 endpoint。
+同一客户端实例的 baseURL 与调用 endpoint 会直接组合；可信 API 前缀也可与明显的后端路径形态
+做**受控**推断，普通页面路由不会成为 API 前缀。
 
-候选验证会按目标应用路径和候选首段分别建立 soft-404 基线，比较正文、规范化正文、HTML 标题和静态资源结构。返回同一 SPA 首页的伪 200、HTML 冒充的 JavaScript 响应以及重复正文不会继续进入接口和子脚本提取流程。
+候选验证会按目标应用路径和候选首段分别建立 soft-404 基线，比较正文、规范化正文、
+HTML 标题和静态资源结构。返回同一 SPA 首页的伪 200、HTML 冒充的 JavaScript 响应
+以及重复正文不会继续进入接口和子脚本提取流程。
 
-JavaScript 资产使用独立预算，不受页面 `--scan` 深度限制。`--max-scripts` 控制最多抓取的 JS/source map 数量，`--script-depth` 控制父 JS 到懒加载子 JS 的递归深度。
+JavaScript 资产使用独立预算，不受页面 `--scan` 深度限制：
 
-`--dynamic` 会把浏览器真实观察到的 script、fetch、XHR 和 frame URL 回灌到同一发现流程，并将 Vue Router 的 `getRoutes()`/route config 结果写入 `runtime_routes`。运行时枚举不会清空路由守卫、修改 meta 或主动导航。
+- `--max-scripts` 控制最多抓取的 JS / source map 数量
+- `--script-depth` 控制父 JS 到懒加载子 JS 的递归深度
 
-JSON 报告中的 `discovery_candidates` 会记录：
+`--dynamic` 会把浏览器真实观察到的 script、fetch、XHR 和 frame URL 回灌到同一发现流程，
+并将 Vue Router 的 `getRoutes()` / route config 结果写入 `runtime_routes`。
+运行时枚举**只读**，不会清空路由守卫、修改 meta 或主动导航。
+
+### 报告字段
+
+`discovery_candidates` 记录：
 
 - 候选 URL 与分数
 - 组成片段与生成理由
@@ -67,7 +95,9 @@ JSON 报告中的 `discovery_candidates` 会记录：
 - HTTP 状态、最终 URL、长度及错误原因
 - 候选类型和用于判断 soft-404 的基线 URL
 
-`endpoint_evidence` 会在不增加新输出文件的前提下，为接口标记 `runtime-confirmed`、`runtime-script-derived`、`static-extracted` 或 `validated-*` 来源，并记录方法、置信度和验证状态。运行时路由中的参数和通配符会通过 `is_template` 标记为路由模板。
+`endpoint_evidence` 为接口标记来源：`runtime-confirmed` / `runtime-script-derived` /
+`static-extracted` / `validated-*`，并记录方法、置信度和验证状态。
+运行时路由中的参数与通配符通过 `is_template` 标记为路由模板。
 
 ## 兼容写法
 
@@ -75,7 +105,8 @@ JSON 报告中的 `discovery_candidates` 会记录：
 rotor-goddess 'https://example.test--cer--time=5--scan=3'
 ```
 
-主动 SQL 报错探测默认关闭，需要时显式使用 `--active`。`--discover` 会产生额外路径请求，但不启用 SQL 探测。
+主动 SQL 报错探测默认关闭，需要时显式使用 `--active`。
+`--discover` 会产生额外路径请求，但不启用 SQL 探测。
 
 ## 配置
 
@@ -85,3 +116,23 @@ wheel 内置：
 - `rotor_goddess/data/headers.txt`
 
 可通过 `--settings` 和 `--headers` 指向自定义文件。
+
+---
+
+## 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构、模块职责、路径组合规则、设计禁令 |
+| [`STATUS.md`](STATUS.md) | 待办与状态总表（**唯一**待办入口） |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本流水、验证数据、版本号规则 |
+| [`archive/`](archive/) | 一次性历史材料（调研、评审线程、旧版问题记录） |
+
+## 开发
+
+```bash
+pytest                    # 59 个用例
+rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
+```
+
+改版本号时 `pyproject.toml` 与 `__init__.py` **必须同步**，否则 `--version` 会不一致。

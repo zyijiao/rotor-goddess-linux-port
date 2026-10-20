@@ -1,3 +1,8 @@
+> **⚠️ 归档材料 — 内容已并入 [`../CHANGELOG.md`](../CHANGELOG.md)**
+> 保留原因：补丁应用方式与 diff 的原始记录。
+
+---
+
 # RotorGoddess 1.2.6.post10 补丁记录（2026-08-18，已并入源码）
 # 应用方式: 把以下 3 个文件复制到 site-packages/rotor_goddess/ 覆盖即可
 #   状态: 补丁已于 2026-08-19 并入权威源码目录

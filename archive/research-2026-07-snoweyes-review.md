@@ -1,3 +1,12 @@
+> **⚠️ 归档材料（2026-07-25）— 部分结论已被推翻**
+>
+> 原文称「Rotor Goddess 当前没有独立的 JS 资产图」，该判断**已过时**：
+> post3 起已实现 `max_scripts` / `script_depth` 独立 JS 队列（见 [`../CHANGELOG.md`](../CHANGELOG.md)）。
+> 文中引用的源码行号亦已漂移，勿照行号定位。
+> 保留原因：「有界 JS 队列 + 动态采集闭环」的设计论证仍有价值。
+
+---
+
 # SnowEyes / SnowEyesPlus 路由发现源码评审
 
 ## 范围与结论
