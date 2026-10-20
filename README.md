@@ -136,3 +136,31 @@ rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
 改版本号时 `pyproject.toml` 与 `__init__.py` **必须同步**，否则 `--version` 会不一致。
+
+### 发版流程
+
+```bash
+# 1. 改版本号（两处）
+#    pyproject.toml       version = "1.3.1"
+#    rotor_goddess/__init__.py   __version__ = "1.3.1"
+
+# 2. 更新 CHANGELOG.md，状态变化同步 STATUS.md
+
+# 3. 测试 + 构建
+pytest
+pip wheel . -w distN --no-deps
+
+# 4. 提交 + 打 tag
+git add -A && git commit -m "..."
+git tag -a v1.3.1 -m "..."
+git push origin master --tags
+
+# 5. 发布（wheel 作为 Release 附件）
+gh release create v1.3.1 distN/*.whl --title "rotor-goddess: v1.3.1" --notes-file /tmp/rel.md
+
+# 6. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
+git rm -r distN-1
+```
+
+> **仓库只保留当前版本的构建产物。** 历史 wheel 一律看 GitHub Releases，
+> 不要在仓库里堆积 `dist10/ dist11/ dist12/ …`。
