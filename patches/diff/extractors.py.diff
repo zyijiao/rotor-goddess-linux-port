@@ -1,0 +1,161 @@
+--- /tmp/whl-src/rotor_goddess/extractors.py	2026-08-18 04:50:20.000000000 +0800
++++ /home/kali/.venv/lib/python3.13/site-packages/rotor_goddess/extractors.py	2026-08-19 09:08:38.294133184 +0800
+@@ -111,6 +111,9 @@
+             continue
+         if url := normalize_url(raw, base):
+             endpoints.add(url)
++    # 变量拼接路径（修复 baseUrl+"/path" 前缀丢失）+ 相对 host 根片段
++    endpoints |= extract_concat_paths(text, base)
++    endpoints |= extract_root_relative(text, base)
+     for source_map in SOURCE_MAP_RE.findall(text):
+         if url := normalize_url(source_map, base):
+             urls.add(url)
+@@ -127,6 +130,148 @@
+     }
+ 
+ 
++# ===== 以下为 2026-08-18 补丁：变量拼接路径提取（baseUrl+"/path" 前缀丢失修复）=====
++# 无前导斜杠、相对 host 根的接口片段（"saleTest/mobileTest"、"pay/getAlipayUrl.do?"）
++ROOT_REL_RE = re.compile(
++    r"(?P<quote>[\"'])(?P<path>[A-Za-z0-9_][A-Za-z0-9_\-.]{1,200}/[A-Za-z0-9_\-./]{1,200})(?P=quote)",
++    re.IGNORECASE,
++)
++# JS 变量赋值: var name = <expr>;
++VAR_ASSIGN_RE = re.compile(r"\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*([^;]+);")
++# 拼接使用: <var>[0] + "frag"  或  <var> + "frag"
++CONCAT_USE_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\[\s*0\s*\])?\s*\+\s*[\"']([^\"']+)[\"']")
++_TOKEN_RE = re.compile(r"""([\"'])(.*?)\1|([A-Za-z_$][\w$]*)\[0\]|([A-Za-z_$][\w$]*)""")
++INTERFACE_EXT_RE = re.compile(r"\.(?:do|action|jsp|json|htm|html|aspx|php)(?:\?[^\"'\s]*)?$", re.IGNORECASE)
++
++
++def _concat_tokens(expr: str) -> list[tuple[str, str]] | None:
++    """把拼接表达式拆成 token 序列：("str", x) / ("host", "") / ("var", name)。"""
++    tokens: list[tuple[str, str]] = []
++    for match in _TOKEN_RE.finditer(expr):
++        if match.group(2) is not None:
++            tokens.append(("str", match.group(2)))
++        elif match.group(3):
++            tokens.append(("host", ""))
++        elif match.group(4):
++            tokens.append(("var", match.group(4)))
++    if not tokens:
++        return None
++    return tokens
++
++
++def _resolve_concat(expr, assignments, depth: int = 0, pos: int = 0) -> str | None:
++    """解析拼接表达式（字符串或 token 列表）为路径字符串（host 前缀留空，由调用方补全）。"""
++    if isinstance(expr, str):
++        tokens = _concat_tokens(expr)
++    else:
++        tokens = expr
++    if tokens is None:
++        return None
++
++    def lookup(name: str) -> list[tuple[str, str]] | None:
++        if isinstance(assignments, dict):
++            return assignments.get(name)
++        found = None
++        for end, n, toks in assignments:
++            if n == name and end <= pos:
++                found = toks
++        return found
++
++    parts: list[str] = []
++    for kind, value in tokens:
++        if kind == "str":
++            parts.append(value)
++        elif kind == "host":
++            parts.append("")
++        else:  # var 引用
++            if depth > 2:
++                return None
++            sub_tokens = lookup(value)
++            if sub_tokens is None:
++                return None
++            sub = _resolve_concat(sub_tokens, assignments, depth + 1, pos)
++            if sub is None:
++                return None
++            parts.append(sub)
++    return "".join(parts)
++
++
++def extract_concat_paths(text: str, base: str) -> set[str]:
++    """追踪 JS 变量拼接（baseUrl+"/path"、arr[0]+"frag"），组合出完整接口 URL。
++
++    修复：PATH_RE 只提取字面量路径，丢失变量前缀（如 baseUrl 的 /apis/appsale/appsale）。
++    """
++    results: set[str] = set()
++    assignments: list[tuple[int, str, list[tuple[str, str]]]] = []
++    for match in VAR_ASSIGN_RE.finditer(text):
++        name, expr = match.group(1), match.group(2)
++        tokens = _concat_tokens(expr)
++        if tokens and not any(k == "var" and v in ("this",) for k, v in tokens):
++            assignments.append((match.end(), name, tokens))
++
++    def latest_tokens(name: str, pos: int) -> list[tuple[str, str]] | None:
++        found = None
++        for end, n, tokens in assignments:
++            if n == name and end <= pos:
++                found = tokens
++        return found
++
++    for match in CONCAT_USE_RE.finditer(text):
++        name, frag = match.group(1), match.group(2)
++        frag = frag.rstrip("?")
++        if not frag or any(c in frag for c in "(){}[];,"):
++            continue
++        # 拼接片段需形似路径：含 "/" 或以接口扩展名结尾（排除 "year+'-'" 这类日期拼接）
++        if "/" not in frag and not INTERFACE_EXT_RE.search(frag):
++            continue
++        tokens = latest_tokens(name, match.start())
++        if tokens is None:
++            continue
++        parts = [t for t in tokens]
++        parts.append(("str", frag))
++        path = _resolve_concat(parts, assignments, pos=match.start())
++        if not path:
++            continue
++        path = path.strip()
++        if not path or any(path.lower().endswith(ext) for ext in NOISE_EXT):
++            continue
++        if path.startswith(("http:", "https:", "//")):
++            if url := normalize_url(path, base):
++                results.add(url)
++            continue
++        if not path.startswith("/"):
++            parts_base = urlsplit(base)
++            path = f"{parts_base.scheme}://{parts_base.netloc}/" + path.lstrip("/")
++        if url := normalize_url(path, base):
++            results.add(url)
++    return results
++
++
++def extract_root_relative(text: str, base: str) -> set[str]:
++    """提取无前导斜杠、相对 host 根的接口片段（"saleTest/mobileTest"、"pay/getAlipayUrl.do?"）。"""
++    results: set[str] = set()
++    parts_base = urlsplit(base)
++    root = f"{parts_base.scheme}://{parts_base.netloc}/"
++    for match in ROOT_REL_RE.finditer(text):
++        raw = match.group("path").rstrip("),;}")
++        if len(raw) < 2:
++            continue
++        if any(raw.lower().endswith(ext) for ext in NOISE_EXT):
++            continue
++        if re.search(r"[\\^$*+?{}[\]|()\s]", raw):
++            continue
++        # 优先接口扩展名；无扩展名时要求至少两级路径且形似业务路径
++        if not INTERFACE_EXT_RE.search(raw):
++            if raw.count("/") < 1 or raw.endswith(("/", ".")):
++                continue
++        # 排除 MIME 类型（text/javascript、application/json 等）
++        if re.match(r"^(?:text|application|image|font|audio|video|multipart)/", raw, re.IGNORECASE):
++            continue
++        if url := normalize_url(root + raw.lstrip("/"), base):
++            results.add(url)
++    return results
++
++
+ def _extract_webpack_chunk_references(text: str, base: str) -> set[str]:
+     marker = WEBPACK_CHUNK_FUNCTION_RE.search(text)
+     if not marker:

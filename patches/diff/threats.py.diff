@@ -1,0 +1,41 @@
+--- /tmp/wheel_orig/rotor_goddess/threats.py	2026-08-19 02:05:54.000000000 +0800
++++ rotor_goddess/threats.py	2026-08-19 12:49:44.829541324 +0800
+@@ -175,6 +175,10 @@
+     if rule.kind == "hardcoded_crypto_key":
+         if "/vendor/" in lowered or "/lib/" in lowered or "/static/" in lowered:
+             return "medium"
++    if rule.kind == "sql_error":
++        # vendor/第三方库中的 SQL 错误特征字符串（chunk-vendors 等）降为 info
++        if "vendor" in lowered or "/lib/" in lowered or VENDOR_HINT_RE.search(lowered):
++            return "info"
+     if rule.kind == "source_map" and SOURCE_MAP_HINT_RE.search(text):
+         return "info"
+     if rule.kind == "internal_ip":
+@@ -184,10 +188,27 @@
+     return rule.severity
+ 
+ 
++def _is_object_property_context(text: str, match_start: int) -> bool:
++    """判断匹配位置是否为对象字面量属性上下文（前面是 { [ , :，仅空白间隔）。
++
++    Vue/Element-UI 表格列定义 {key:"action", label:"操作"} 等大量此类上下文
++    会被 hardcoded_crypto_key 误报，这里统一排除；CryptoJS.parse 用法另行放行。
++    """
++    i = match_start - 1
++    while i >= 0 and text[i] in " \t\r\n":
++        i -= 1
++    return i >= 0 and text[i] in "{[,:"
++
++
+ def match_threats(url: str, text: str) -> list[Finding]:
+     findings = _private_key_findings(url, text)
+     for rule in RULES:
+         for match in rule.pattern.finditer(text):
++            # hardcoded_crypto_key 降噪：对象字面量属性位置（key:"xxx"）排除，
++            # 除非匹配文本内含 CryptoJS.enc.Utf8.parse(...)（真实加解密用法）
++            if rule.kind == "hardcoded_crypto_key":
++                if _is_object_property_context(text, match.start()) and "CryptoJS.enc.Utf8.parse(" not in match.group(0):
++                    continue
+             evidence = match.group(0)[:240]
+             severity = _source_aware_severity(url, rule, text)
+             findings.append(Finding(rule.kind, severity, url, evidence, rule.detail))

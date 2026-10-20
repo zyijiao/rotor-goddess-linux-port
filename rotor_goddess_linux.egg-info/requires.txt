@@ -1,0 +1,10 @@
+requests<3,>=2.31
+
+[ai]
+zhipuai<3,>=2.1
+
+[dev]
+pytest<9,>=8
+
+[dynamic]
+playwright<2,>=1.44
