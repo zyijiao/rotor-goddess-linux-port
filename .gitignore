@@ -10,3 +10,7 @@ build/
 *.egg-info/
 
 # 注意：distN/ 是**要**进版本控制的（仓库只保留当前版本的 wheel）
+
+# 扫描输出目录（站点测试记录，不随仓库发版）
+RotorGoddess-output-combined/
+RotorGoddess-output-combined111/

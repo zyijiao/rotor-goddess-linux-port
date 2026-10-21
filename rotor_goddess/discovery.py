@@ -68,6 +68,11 @@ LOW_VALUE_SINGLETONS = {
     "alpha", "beta", "color", "height", "hue", "left", "opacity", "saturation",
     "size", "top", "value", "width", "x", "y",
 }
+# RG-BUG-007：URL 路径里不可能出现的字符。JS 里任意一个字符串字面量（正则片段、
+# 报错文案、表达式残片）都会被当路径，于是一堆 `(string|element)`、`+ result.value });`
+# 这类垃圾挤占了候选预算，把真实 API 挤出去。只保留 URL path 合法字符：
+# 字母数字（含非 ASCII）、`- . _ ~ / % @`。
+PATH_UNSAFE_RE = re.compile(r"[^\w\-.~/%~@]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +113,7 @@ FRAGMENT_RULES = (
         "api_endpoint",
         90,
         re.compile(
-            r"\b(?:\$|jQuery)\.(?P<method>get|post|put|delete|patch)\s*\(\s*[\"'](?P<path>[^\"']{2,300})[\"']",
+            r"(?:\$|jQuery)\.(?P<method>get|post|put|delete|patch)\s*\(\s*[\"'](?P<path>[^\"']{2,300})[\"']",
             re.IGNORECASE,
         ),
     ),
@@ -118,8 +123,9 @@ FRAGMENT_RULES = (
         re.compile(
             # RG-BUG-004：axios 配置对象的 url + method 是**相邻显式字面量**，
             # 不是按函数名猜方法（STATUS §5 的禁令针对的是猜），因此可以安全提取。
+            # RG-BUG-006：jQuery 写 `type:` 而不是 `method:`，两者等价。
             r"\burl\s*:\s*[\"'](?P<path>[^\"']{2,300})[\"']\s*,\s*"
-            r"method\s*:\s*[\"'](?P<method>[a-zA-Z]+)[\"']",
+            r"(?:method|type)\s*:\s*[\"'](?P<method>post|get|put|patch|delete|head|options)[\"']",
             re.IGNORECASE,
         ),
     ),
@@ -127,16 +133,41 @@ FRAGMENT_RULES = (
         "api_endpoint",
         90,
         re.compile(
-            r"\bmethod\s*:\s*[\"'](?P<method>[a-zA-Z]+)[\"']\s*,\s*"
+            r"\b(?:method|type)\s*:\s*[\"'](?P<method>post|get|put|patch|delete|head|options)[\"']\s*,\s*"
             r"url\s*:\s*[\"'](?P<path>[^\"']{2,300})[\"']",
             re.IGNORECASE,
         ),
     ),
     FragmentRule(
         "api_endpoint",
+        90,
+        re.compile(
+            # RG-BUG-006：jQuery `$.ajax({ type: "POST", url: <表达式> + '/x' })`。
+            # 与 axios 规则同理——method 与 url 都来自**同一个配置对象里的显式字面量**，
+            # 不是猜。`type`/`url` 顺序不限；url 允许 `baseUrl + '/x'` 这种表达式，
+            # 取表达式末尾那个字符串字面量。
+            r"(?:\$|jQuery)\.ajax\s*\(\s*\{[^{}]{0,400}?"
+            r"(?:method|type)\s*:\s*[\"'](?P<method>post|get|put|patch|delete|head|options)[\"']"
+            r"[^{}]{0,400}?\burl\s*:\s*[^\"'\n,;]{0,200}?[\"'](?P<path>[^\"']{2,300})[\"']",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    FragmentRule(
+        "api_endpoint",
+        90,
+        re.compile(
+            r"(?:\$|jQuery)\.ajax\s*\(\s*\{[^{}]{0,400}?"
+            r"\burl\s*:\s*[^\"'\n,;]{0,200}?[\"'](?P<path>[^\"']{2,300})[\"']"
+            r"[^{}]{0,400}?"
+            r"(?:method|type)\s*:\s*[\"'](?P<method>post|get|put|patch|delete|head|options)[\"']",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    FragmentRule(
+        "api_endpoint",
         88,
         re.compile(
-            r"\b(?:\$|jQuery)\.ajax\s*\(\s*\{[^}]*?\burl\s*:\s*[\"'](?P<path>[^\"']{2,300})[\"']",
+            r"(?:\$|jQuery)\.ajax\s*\(\s*\{[^}]*?\burl\s*:\s*[^\"'\n,;]{0,200}?[\"'](?P<path>[^\"']{2,300})[\"']",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
@@ -273,6 +304,12 @@ def normalize_fragment(value: str) -> str | None:
     raw = unquote(value.strip().strip("\"'"))
     if not raw or raw.startswith(("data:", "javascript:", "mailto:", "tel:", "#")):
         return None
+    absolute = raw.startswith(("/", "//")) or "://" in raw
+    # RG-BUG-007：没有前导斜杠、也不含 `/` 的裸字符串（`Object`、`RegExp`、`body`、
+    # `message`、`目标`…）是 JS 标识符/文案，不是路径。以前一律补上 `/` 当路径用，
+    # 结果这些词占满了候选预算。
+    if not absolute and "/" not in raw:
+        return None
     if raw.startswith("//"):
         parsed = urlsplit("http:" + raw)
     elif "://" in raw:
@@ -285,6 +322,21 @@ def normalize_fragment(value: str) -> str | None:
     # `"/a,/b"` 这类是字符串字面量被当成路径（如 `"x,y".indexOf(url)`），不是真实 URL
     if re.search(r",\s*/", path):
         return None
+    # RG-BUG-007：只放行 URL path 合法字符，挡掉正则片段 / 报错文案 / 表达式残片
+    if PATH_UNSAFE_RE.search(path):
+        return None
+    # `.`、`./`、`../` 段在 URL 里没有意义，先折叠再判断（`/.` → `/`，`/./a` → `/a`）
+    if "." in _path_segments(path) or ".." in _path_segments(path):
+        folded: list[str] = []
+        for segment in _path_segments(path):
+            if segment == ".":
+                continue
+            if segment == "..":
+                if folded:
+                    folded.pop()
+                continue
+            folded.append(segment)
+        path = "/" + "/".join(folded)
     if path.lower().endswith(NOISE_EXT) or any(prefix in path.lower() for prefix in NOISE_PREFIX):
         return None
     if path != "/":

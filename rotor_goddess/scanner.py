@@ -61,6 +61,10 @@ MAX_REQUEST_RETRIES = 2
 MAX_DYNAMIC_SCRIPT_BYTES = 8 * 1024 * 1024
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 CACHE_BUSTER_RE = re.compile(r"(?i)[?&](?:s_cache|_t|v|timestamp|ver|rand|rnd|t|nocache|_)=\d+")
+# RG-BUG-009：后抓页面（发现阶段之后才抓的那批）里新出现的接口，单独给一个小预算补测。
+# 值刻意小：这一轮是查漏，不是第二轮全量扫描。
+LATE_DISCOVERY_MAX_CANDIDATES = 120
+LATE_DISCOVERY_MAX_PROBES = 40
 NOISE_EXT = (
     ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".swf", ".mp4", ".webm", ".mp3",
@@ -236,7 +240,10 @@ class Scanner:
         self._stats_lock = threading.Lock()
         self._stats: dict[str, int] = dict.fromkeys(self.STAT_KEYS, 0)
 
-    STAT_KEYS = ("requests", "retries", "transport_errors", "connection_resets", "redirect_loops")
+    STAT_KEYS = (
+        "requests", "retries", "transport_errors", "connection_resets",
+        "redirect_loops", "redirect_unreachable",
+    )
 
     def _reset_stats(self) -> None:
         with self._stats_lock:
@@ -404,9 +411,45 @@ class Scanner:
                 if "reset" in lowered or "econnreset" in lowered or "connection aborted" in lowered:
                     self._stat("connection_resets")
                 if attempt >= MAX_REQUEST_RETRIES:
+                    # RG-BUG-008：跟着重定向跳到不可达目标（例：301 → http://host:1080/x）
+                    # 时会连接失败。这时不能再把整个请求当传输错误丢掉——**3xx 本身就是
+                    # 「该路径存在」的证据**，Location 还常常泄露真实端口。用 no-follow
+                    # 单次重取，把 3xx + Location 留下（与 RG-DISC-004 同思路）。
+                    if allow_redirects:
+                        salvaged, salvaged_error, salvaged_attempts = self._request_no_follow(
+                            url
+                        )
+                        if salvaged is not None:
+                            self._stat("redirect_unreachable")
+                            return salvaged, "", attempts + salvaged_attempts
+                        if salvaged_error:
+                            last_error = f"{last_error} | no-follow: {salvaged_error}"
                     break
                 time.sleep(0.25 * (2**attempt))
         return None, last_error, attempts
+
+    def _request_no_follow(self, url: str) -> tuple[requests.Response | None, str, int]:
+        """单次不跟随重定向的 GET，仅用于从「重定向目标不可达」里抢救 3xx 证据。
+
+        刻意不走 `_request_get` 的重试链：那会为同一个坏跳转再烧 3 次请求。
+        """
+        self._stat("requests")
+        try:
+            response = self._session().get(
+                url,
+                timeout=self.options.timeout,
+                verify=self.options.verify_tls,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            self._stat("transport_errors")
+            return None, f"{type(exc).__name__}: {exc}", 1
+        if not response.is_redirect:
+            # 不是重定向，说明问题不在跳转上，交回调用方按原错误处理
+            response.close()
+            return None, "", 1
+        return response, "", 1
 
     def _fetch(self, url: str) -> tuple[PageResult, str]:
         if self.options.sleep:
@@ -1261,7 +1304,25 @@ class Scanner:
             base_url,
             limit=self.options.discovery_max_candidates,
         )
-        candidates = [item for item in candidates if self._in_scope(item.url, root_host)]
+        return self._probe_selected(
+            candidates,
+            base_url,
+            report,
+            queued,
+            probe_limit=self.options.discovery_max_probes,
+            summary_prefix=f"    路径证据={len(evidence)} ",
+        )
+
+    def _probe_selected(
+        self,
+        candidates: list[DiscoveryCandidate],
+        base_url: str,
+        report: ScanReport,
+        queued: set[str],
+        *,
+        probe_limit: int,
+        summary_prefix: str = "    ",
+    ) -> list[str]:
         queued_keys = {_url_identity(url) for url in queued}
         to_probe: list[DiscoveryCandidate] = []
         kind_probe_counts: dict[str, int] = {}
@@ -1304,7 +1365,7 @@ class Scanner:
             if fallback_limit is not None and current_kind_count >= fallback_limit:
                 candidate.error = "not probed: kind budget"
                 continue
-            if len(to_probe) < self.options.discovery_max_probes:
+            if len(to_probe) < probe_limit:
                 to_probe.append(candidate)
                 kind_probe_counts[candidate.candidate_kind] = current_kind_count + 1
             else:
@@ -1358,11 +1419,55 @@ class Scanner:
         report.endpoints.extend(accepted)
         uniform_count = sum(1 for item in candidates if item.uniform)
         print(
-            f"    路径证据={len(evidence)} 候选={len(candidates)} "
+            f"{summary_prefix}候选={len(candidates)} "
             f"基线={len(baselines)} 已探测={len(valid_probes)} 有效={len(accepted)} "
             f"壳页={uniform_count}"
         )
         return accepted
+
+    def _supplement_discovery(
+        self,
+        base_url: str,
+        root_host: str,
+        report: ScanReport,
+        queued: set[str],
+    ) -> None:
+        """RG-BUG-009：把「发现阶段之后才抓到的页面」里的新接口补进候选并探测。
+
+        发现阶段的候选是在 `to_fetch` 之前生成的。那之后才抓的页面，其内联脚本里
+        `$.ajax({type:"POST", url:...})` 这类调用只会进报告，**从来没被请求过**——
+        真实接口就这样在报告里"看得见、验不了"。这里只补 `api_endpoint`（最硬的
+        证据类型），并给独立小预算，不做第二轮全量铺开。
+        """
+        # 只排除「已经作为候选评估过」的 URL。注意不能用 report.endpoints：
+        # 里面同时装着静态提取到的、尚未探测过的接口，排掉就正好漏掉本要补的那批。
+        known = {_url_identity(item.url) for item in report.discovery_candidates}
+        evidence: list[PathEvidence] = []
+        for page in report.pages:
+            for item in page.path_evidence:
+                if item.source_kind == "api_endpoint":
+                    evidence.append(item)
+        if not evidence:
+            return
+        late = [
+            candidate
+            for candidate in generate_discovery_candidates(
+                evidence, base_url, limit=LATE_DISCOVERY_MAX_CANDIDATES
+            )
+            if _url_identity(candidate.url) not in known
+            and self._in_scope(candidate.url, root_host)
+        ]
+        if not late:
+            return
+        print(f"[*] 补充发现阶段: 后抓页面里的新接口 {len(late)} 条")
+        self._probe_selected(
+            late,
+            base_url,
+            report,
+            queued,
+            probe_limit=LATE_DISCOVERY_MAX_PROBES,
+            summary_prefix="    [补充] ",
+        )
 
     @staticmethod
     def _filter_vendor_endpoints(report: ScanReport) -> list[str]:
@@ -1608,6 +1713,11 @@ class Scanner:
                                 report.findings.extend(page.findings)
                                 report.endpoints.extend(page.endpoints)
                                 report.javascript_urls.extend(page.javascript)
+                # RG-BUG-009：这批页面是在候选生成之后才抓的，它们内联脚本里的接口
+                # 以前只进报告、从没被请求过。补一轮有界候选把漏掉的接口探掉。
+                self._supplement_discovery(
+                    normalized, root_host, report, known_urls | visited
+                )
 
         report.discovered_urls = sorted(visited | script_seen | set(report.discovered_urls))
         report.javascript_urls = sorted(set(report.javascript_urls))

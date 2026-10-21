@@ -679,7 +679,7 @@ def extract_wrapper_calls(text: str) -> list[tuple[str, str, str, str, int]]:
 
 
 def extract_object_member_paths(text: str) -> set[str]:
-    """组合 Apix.member + "/frag" 形式的接口路径（RG-EXTRACT-002 seepln 案例）。
+    """组合 Apix.member + "/frag" 形式的接口路径（RG-EXTRACT-002）。
 
     只处理"对象字面量成员值本身是路径"的关系证据，不做跨对象猜测。
     """

@@ -23,6 +23,39 @@
 
 ---
 
+## [1.3.3] — 2026-10-21
+
+**第二个站点复测（传统 jQuery 多页应用）。v1.3.2 的 5 个 SPA 修复在这个站点一个都没被触发
+——站点里没有 axios、没有拦截器、没有 webpack chunk，所以那批修复只能算「不适用」。
+但这轮把另一种技术栈的缺陷全暴露出来了：jQuery 系的 `$.ajax` 支持**整条链路是死的**。**
+
+复测数据（seepln.zsins.com，同一目标 v1.3.2 → v1.3.3）：
+
+| 指标 | v1.3.2 | v1.3.3 |
+|---|---:|---:|
+| **POST 已验证** | **0** | **1**（`/cas/service/validateWeakPassword`，200/36B） |
+| 请求数 | 382 | **326** |
+| 重试 | 102 | **46** |
+| 传输错误 | 126 | **42** |
+| 重定向目标不可达（已抢救） | — | 14 |
+
+| 编号 | 缺陷 | 根因 | 修法 |
+|---|---|---|---|
+| RG-BUG-006 | jQuery 站点一条接口都验不了 | ① jQuery 用 `type:` 不是 `method:`；② `$.ajax` 的 url 常是 `base + '/x'` 表达式，规则要求紧跟引号；③ **`\b(?:\\$|jQuery)` 里的 `\b` 在 `$` 前不存在，所有 `$.xxx` 规则一直是死的**（只有 `jQuery.xxx` 生效） | `type` 作 `method` 别名；url 允许表达式取末尾字面量；去掉 `\b` |
+| RG-BUG-007 | 真实 API 被垃圾串挤出候选预算 | `normalize_fragment` 给**任意** JS 字符串补 `/` 当路径，`Object`/`RegExp`/`(string|element)`/`+ result.value });`/`Please enter a valid URL.` 全成了候选（184/300 条） | 裸词（无前导 `/` 且不含 `/`）不算路径；只放行 URL path 合法字符；`.`/`..` 段折叠 |
+| RG-BUG-008 | 重定向目标不可达时丢掉 3xx 证据 | 服务器发 `301 → http://host:1080/x`（坏跳转），跟随后连接失败，整条记成 `ConnectTimeout`，14 条真实目录作废，还白烧 102 次重试 | 传输失败后用 `_request_no_follow` 单次重取，保留 3xx + Location（与 RG-DISC-004 同思路） |
+| RG-BUG-009 | 后抓页面里的接口只进报告、从没被请求过 | 候选在 `to_fetch` **之前**生成；那之后抓到的页面，内联脚本里的 `$.ajax` 端点不会进候选 | 抽出 `_probe_selected`，新增 `_supplement_discovery`：对后抓页面补一轮有界候选（120 候选 / 40 探测） |
+
+**关键证据**：`/cas/service/validateWeakPassword` 在 v1.3.2 报告里"看得见、验不了"
+（`endpoints` 有、`discovery_candidates` 里 0 条）；v1.3.3 自己找到并验证
+`POST → 200, 36B`，与手工 `curl` 结果（`{"code":300,"msg":"参数不完整"}`）逐字节一致。
+
+**本轮不做的事**：`--probe-post` 仍然只管空 body；`/cas/...` 这类接口的真实参数不做猜测。
+
+测试：`142 passed, 1 skipped`（新增 `tests/test_v133_fixes.py` 36 条）。
+
+---
+
 ## [1.3.2] — 2026-10-21
 
 > **发版说明**：`v1.3.1` 只打了 wheel（`dist14/`）但**从未提交、未打 tag、未发布**，

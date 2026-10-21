@@ -12,11 +12,33 @@
 
 ## 一、未完成（按优先级）
 
-**当前没有 P1 / P2 代码待办。** v1.3.2 已修掉复测暴露的全部缺陷（见第二节 A），v1.3.1 已把此前 11 条全部落地（见第二节），
+**当前没有 P1 / P2 代码待办。** v1.3.3 已修掉第二个站点复测暴露的全部缺陷（见第二节 二 A），
+v1.3.2 修掉第一个站点的全部缺陷（见第二节 A），v1.3.1 把此前 11 条全部落地。
 剩下的是「真实环境复核」这类动作，不是代码缺陷，见第四节。
 
 ---
 
+## 二 二 A、v1.3.3 本轮完成（第二个站点复测暴露的 4 个缺陷）
+
+第二个站点是**传统 jQuery 多页应用**（非 SPA）。结论先说清楚：
+v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 拦截器 / webpack chunk），
+属于「不适用」，既不是通过也不是失败。但这轮把另一种技术栈的缺陷全暴露了。
+
+| 编号 | 缺陷 | 修复位置 | 验证 |
+|---|---|---|---|
+| RG-BUG-006 | jQuery 站点一条接口都验不了：`type:` 不被当 method；`$.ajax` 的 url 常是表达式；**`\b(?:\$|jQuery)` 的 `\b` 在 `$` 前不存在，所有 `$.xxx` 规则一直是死的** | `discovery.py` 4 条 `FRAGMENT_RULES`（`type` 别名 / url 表达式 / 去 `\b`） | 6 条单测；靶站 POST 已验证 **0 → 1** |
+| RG-BUG-007 | 任意 JS 字符串被补 `/` 当路径，184/300 条候选是垃圾（`(string|element)`、`+ result.value });`、`Object`…），真实 API 被挤出预算 | `discovery.py` `normalize_fragment()` + 新增 `PATH_UNSAFE_RE` | 15 条拒绝 + 8 条保留单测；靶站路径证据 1038 → 439 |
+| RG-BUG-008 | 跟随重定向到不可达端口时丢掉 3xx 证据（14 条真实目录作废，白烧 102 次重试） | `scanner.py` `_request_get()` 尾部 + 新增 `_request_no_follow()` + `redirect_unreachable` 计数 | 2 条单测；靶站 `redirect_unreachable=14`、重试 102 → 46 |
+| RG-BUG-009 | 发现阶段之后才抓的页面，其内联脚本里的接口只进报告、从没被请求过 | `scanner.py` 抽出 `_probe_selected()` + 新增 `_supplement_discovery()` | 3 条单测；靶站补测 6 条、命中 1 条真实 POST 接口 |
+
+**硬指标**：`POST /cas/service/validateWeakPassword` 在 v1.3.2 报告里 `endpoints` 有、
+`discovery_candidates` 里 0 条；v1.3.3 自己找到并验证 `200 / 36B`，
+与手工 `curl` 的 `{"code":300,"msg":"参数不完整"}` 逐字节一致。
+
+**设计取舍**：`301 → 不可达目标` 记为 `redirect-only`（`accepted=False`），
+因为跳转成功不等于目标可用；但 Location 会完整写进报告——本例里它泄露了内网端口 `:1080`。
+
+---
 ## 二 A、v1.3.2 本轮完成（复测暴露的 5 个缺陷 + 3 个次生缺陷）
 
 来源 `RotorGoddess-output-combined/10.28.0.23/TOOL-DEFECTS-10.28.0.23.md`（站点记录，不在本仓库）：
