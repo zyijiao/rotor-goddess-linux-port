@@ -1,2 +1,0 @@
-[console_scripts]
-rotor-goddess = rotor_goddess.cli:main

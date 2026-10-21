@@ -151,7 +151,7 @@ wheel 内置：
 ## 开发
 
 ```bash
-pytest                    # 88 个用例（v1.3.1）
+pytest                    # 107 个用例（v1.3.2，106 passed + 1 skipped）
 rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
@@ -194,10 +194,11 @@ git rm -r distN-1
 
 仓库里有两个构建相关目录，性质不同：
 
-| 目录 | 是什么 | 能否随时删除 |
-|---|---|---|
-| `distN/` | 打包出来的 wheel，发版用 | 发版并上传 Release 后即可删 |
-| `build/` | setuptools 的**中间产物**（`build/lib/` 是源码副本） | **可以**，下次构建自动重建 |
+| 目录 | 是什么 | 进版本控制 | 能否随时删除 |
+|---|---|---|---|
+| `distN/` | 打包出来的 wheel，发版用 | **是**（只留当前版本） | 上传 Release 后即可删 |
+| `build/` | setuptools 的**中间产物**（`build/lib/` 是源码副本） | 否（`.gitignore`） | **可以**，下次构建自动重建 |
+| `*.egg-info/` | setuptools 元数据（`PKG-INFO` / `SOURCES.txt` …） | 否（`.gitignore`） | **可以**，下次构建自动重建 |
 
 **`build/` 只叠加、不清理。** 构建时它会把新文件覆盖进去，但**从不删除**源端已删掉的文件：
 
@@ -211,6 +212,7 @@ build/lib/rotor_goddess/old_module.py  ← 它还在
 所以发版前执行 `rm -rf build/` 是一次**干净重建**，避免残留文件混进 wheel。
 平时改代码、跑测试完全用不到 `build/`，删不删都不影响运行。
 
-> 长期建议：`build/` 本不该进版本控制。若日后要彻底摆脱，可执行
-> `git rm -r --cached build/` 并把它加入 `.gitignore`（文件仍留在磁盘上）。
-> 当前保持原样，不做处理。
+> **`build/` 与 `*.egg-info/` 已从版本控制移除**（`.gitignore` 忽略，本地文件保留）。
+> 移除前做过一次验证：把两目录彻底删光后从零构建，产出的 wheel 与删除前
+> **内容完全一致**（17 个条目、`.py` 内容联合指纹相同、大小相同，仅内部时间戳不同），
+> 且测试照常全绿。所以清理这两个目录不会影响打包、安装或运行。

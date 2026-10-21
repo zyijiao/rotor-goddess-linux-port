@@ -4,3 +4,9 @@ __pycache__/
 .venv/
 *.swp
 .DS_Store
+
+# 构建中间产物（setuptools 生成，构建时自动重建，不进版本控制）
+build/
+*.egg-info/
+
+# 注意：distN/ 是**要**进版本控制的（仓库只保留当前版本的 wheel）
