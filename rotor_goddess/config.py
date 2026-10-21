@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from . import __version__
+
 
 DEFAULT_SETTINGS = {
     "自动更新": "OFF",
@@ -45,7 +47,7 @@ def load_settings(path: Path | None) -> dict[str, str]:
 
 def load_headers(path: Path | None) -> dict[str, str]:
     if path is None or not path.exists():
-        return {"User-Agent": "Rotor-Goddess-Linux/1.2.6.post3"}
+        return {"User-Agent": f"Rotor-Goddess-Linux/{__version__}"}
     headers: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw.strip()

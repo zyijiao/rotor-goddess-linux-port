@@ -66,10 +66,13 @@ class ExternalEvidenceHandler(BaseHTTPRequestHandler):
         pass
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
 def _scanner() -> Scanner:
     options = Options(timeout=5, threads=2, discover=True, discovery_max_candidates=200, discovery_max_probes=100)
-    headers = load_headers(Path("/home/kali/linux-port source code/config/headers.txt"))
-    settings = load_settings(Path("/home/kali/linux-port source code/config/settings.txt"))
+    headers = load_headers(PROJECT_ROOT / "config" / "headers.txt")
+    settings = load_settings(PROJECT_ROOT / "config" / "settings.txt")
     return Scanner(options, headers, settings)
 
 

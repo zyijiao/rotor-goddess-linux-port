@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.3.0`
+当前版本：`1.3.1`
 
 ---
 
@@ -61,8 +61,8 @@
   -> 静态路由与 API 证据提取
   -> 动态浏览与运行时请求捕获
   -> baseURL / API namespace / 应用上下文推导
-  -> 候选 URL 合并、去重、排序
-  -> 有界 HTTP 基线验证
+  -> 候选 URL 合并、去重、按证据等级分桶
+  -> 有界 HTTP 基线验证（含壳页/重定向判定）
   -> 接口、路由、敏感信息、运行时证据归档
   -> JSON / HTML 报告
 ```
@@ -80,6 +80,7 @@
 - 生成原始路径与上下文路径**两份**候选
 - 控制候选数量、探测数量与排序
 - 对候选 URL 做基线验证
+- 探测顺序按 `PROBE_KIND_PRIORITY` 分桶，低值类型独立限额
 - 记录 `probed` / `valid` / 证据来源 / 失败原因
 
 关键约束：
@@ -101,12 +102,18 @@
 - 字符串拼接生成的完整绝对 URL
 - 懒加载 chunk 中的接口
 - 运行时请求相关的静态片段
+- 薄封装调用（`l("api/x")`）与对象成员拼接（`Api.user + "/list"`）
+- 显式挂载前缀（`publicPath` / `__webpack_require__.p` / router base）
+- AMD 模块名与 i18n 资源噪声排除
 
 绝对 URL 只作为**来源证据**记录。其主机若非用户指定目标，不得改造成当前目标下的扫描候选。
 
 ### `scanner.py` — 扫描调度
 
 页面深度、页面/脚本数量限制、静态/动态组合、并发、超时、discovery 预算、结果汇总、报告输出。
+
+v1.3.1 起还负责：探测顺序分桶与限额、请求尝试次数与 `request_stats`、
+按连接重置比例自适应降并发、重定向循环 no-follow 重取、WAF 指纹与 `blocked_by_waf`。
 
 `--dynamic` 用 Playwright 采集真实 script / fetch / XHR / frame，回灌到同一发现流程；
 Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取，写入 `runtime_routes`。
@@ -120,6 +127,8 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 - `JSEncrypt` 的 PEM **拼接代码**不能判为真实私钥
 - 只有可解析的连续 PEM 块（base64 严格解码 + DER/OpenSSH 结构校验）才升级为 `private_key / critical`
 - 来源感知降级：Monaco / CSS 属性 / vendor 中的通用标记降为 `info` 或 `medium`
+- WAF / 防护设备指纹（雷池 SafeLine、Cloudflare、阿里云盾、安全狗等）：拦截页不是「无内容」
+- 只发 GET/HEAD：候选携带 `method`，POST/PUT/DELETE 只记证据不代发；401/403/407/405/429 一律不判「已验证」
 
 ---
 
@@ -137,6 +146,7 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 | `client_base` | 显式 `axios.create({ baseURL })` 或等价物 |
 | `endpoint_stem` | 叶子路径，如 `/login/QUERY/B` |
 | `full_path` | 运行时或高置信静态提取得到的完整请求路径 |
+| `app_mount` | 显式声明的应用挂载前缀（publicPath / router base / basePath） |
 | `sensitive_guess` | 内置兜底字典候选 |
 
 每条证据必须保留：`source_url` / `relation_id` / `position` / `provenance`。
@@ -148,22 +158,29 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 3. 可信 `api_namespace` + 后端形态 endpoint
 4. 运行时确认的 `full_path` 反推为 `app_prefix` / `api_namespace` / `endpoint_stem`，
    且**只能**在**同 family、同 source bundle** 内泛化到兄弟路径
+5. `app_mount`（显式声明）+ `endpoint_stem`：优先于页面前缀启发式，且根候选必须保留
 
-### 5.3 置信度排序桶
+### 5.3 探测优先顺序与分数
+
+探测顺序按**证据等级分桶**（`PROBE_KIND_PRIORITY`），分数只在桶内决定先后：
 
 ```
-1. runtime-confirmed
-2. runtime_aligned_prefix_chain
-3. linked_api
-4. inferred_api_prefix
-5. direct_endpoint
-6. route
-7. generic
-8. sensitive_guess
-9. variant
+1. runtime_aligned_prefix_chain   (440)
+2. linked_api                     (360)
+3. app_mounted_api                (320)
+4. inferred_api_prefix            (375-390)
+5. declared_mount_endpoint        (355)
+6. direct_endpoint                (300 + confidence)
+7. contextual_endpoint            (350 / 345)
+8. sitemap / robots / api_prefix
+9. route / generic / component
+10. sensitive_guess
+11. variant
 ```
 
-探测预算优先高桶；低价值类型单独限额，避免被组合笛卡尔积占满。
+低价值类型另有限额（`PROBE_KIND_FALLBACK_LIMITS`）：`direct_endpoint` 120、
+`contextual_endpoint` 40、`declared_mount_endpoint` 40、`route` 25、`generic` 20、
+`variant` 20、`sensitive_guess` 15。低价值类型被限额挡住时必须在 `error` 写明 `kind budget`。
 
 ### 5.4 family 规则
 
@@ -194,6 +211,8 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 | 用全局敏感词黑名单压制 finding | 会漏真实 first-party secret |
 | 把未探测候选标记为有效 | 违背证据原则 |
 | 把 302 / 403 / TLS 失败当作接口确认 | 同上 |
+| 把 WAF 拦截页当作「目标无内容」 | 会误判为已扫干净，必须单独识别 |
+| 让统一响应壳页留在 endpoints 里 | verified 降级不够，必须撤销 accepted |
 | 从函数名猜 HTTP method（`save*`→POST） | 降低报告可信度 |
 | 清空 Vue Router 守卫 / 改 `meta.auth` | 改变目标行为即污染证据 |
 | 用单个 Webpack 大正则冒充「支持 Webpack」 | 应拆分多策略并各带置信度 |

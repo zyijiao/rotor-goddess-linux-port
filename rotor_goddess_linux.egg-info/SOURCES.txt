@@ -25,3 +25,5 @@ tests/test_fp_uniform_regressions.py
 tests/test_post11_features.py
 tests/test_precision_regressions.py
 tests/test_route_asset_discovery.py
+tests/test_v131_features.py
+tests/test_v132_defect_fixes.py

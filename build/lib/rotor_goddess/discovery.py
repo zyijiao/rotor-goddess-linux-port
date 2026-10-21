@@ -4,6 +4,15 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from .extractors import (
+    amd_noise_spans,
+    extract_interceptor_prefixes,
+    extract_mount_declarations,
+    extract_object_member_paths,
+    extract_wrapper_calls,
+    is_i18n_source,
+    resolve_string_binding,
+)
 from .models import DiscoveryCandidate, PathEvidence
 
 
@@ -27,6 +36,14 @@ SENSITIVE_PATHS = [
 
 BACKUP_EXTS = [".bak", ".old", ".orig", ".save", ".swp", "~", ".backup", ".tmp", ".disabled"]
 ARCHIVE_EXTS = [".zip", ".tar.gz", ".tgz", ".tar", ".7z", ".rar"]
+# 归档/压缩变体只对"可打包的产物型文件"生成，避免 robots.txt.zip 这类噪声
+ARCHIVE_ELIGIBLE_SUFFIXES = (
+    ".php", ".jsp", ".do", ".action", ".asp", ".aspx", ".sql", ".db", ".sqlite",
+    ".json", ".xml", ".csv", ".conf", ".config", ".ini", ".properties", ".yml",
+    ".yaml", ".env", ".bak", ".zip", ".tar", ".gz", ".tgz", ".log",
+)
+# .min / .map 变体只对可压缩的前端代码有意义
+MINIFIABLE_SUFFIXES = (".js", ".css")
 ALT_EXT_MAP = {
     ".jsp": [".do", ".json", ".html", ".action", ".jsp.bak", ".jsp~"],
     ".do": [".jsp", ".json", ".html", ".action", ".do.bak", ".do~"],
@@ -92,6 +109,26 @@ FRAGMENT_RULES = (
         90,
         re.compile(
             r"\b(?:\$|jQuery)\.(?P<method>get|post|put|delete|patch)\s*\(\s*[\"'](?P<path>[^\"']{2,300})[\"']",
+            re.IGNORECASE,
+        ),
+    ),
+    FragmentRule(
+        "api_endpoint",
+        90,
+        re.compile(
+            # RG-BUG-004：axios 配置对象的 url + method 是**相邻显式字面量**，
+            # 不是按函数名猜方法（STATUS §5 的禁令针对的是猜），因此可以安全提取。
+            r"\burl\s*:\s*[\"'](?P<path>[^\"']{2,300})[\"']\s*,\s*"
+            r"method\s*:\s*[\"'](?P<method>[a-zA-Z]+)[\"']",
+            re.IGNORECASE,
+        ),
+    ),
+    FragmentRule(
+        "api_endpoint",
+        90,
+        re.compile(
+            r"\bmethod\s*:\s*[\"'](?P<method>[a-zA-Z]+)[\"']\s*,\s*"
+            r"url\s*:\s*[\"'](?P<path>[^\"']{2,300})[\"']",
             re.IGNORECASE,
         ),
     ),
@@ -166,10 +203,13 @@ FRAGMENT_RULES = (
 )
 
 CLIENT_BASE_RE = re.compile(
-    r"\b(?:const|let|var)?\s*(?P<client>[$A-Za-z_][$\w]*)\s*=\s*"
-    r"(?:axios|[$A-Za-z_][$\w]*)\.create\s*\(\s*\{"
+    # RG-BUG-002：客户端可以是点号链（`c.a.create`、`axios.default.create`），
+    # baseURL 的值可以是字符串字面量，也可以是变量（`baseURL: s`），
+    # 变量再经 resolve_string_binding() 还原。
+    r"\b(?:const|let|var)?\s*(?P<client>[A-Za-z_$][\w$]*)\s*=\s*"
+    r"(?:axios|[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\.\s*create\s*\(\s*\{"
     r"(?:(?!\}\s*\)).){0,2500}?\b(?:baseURL|baseUrl|basePath|apiPrefix)\s*[:=]\s*"
-    r"[\"'](?P<path>[^\"']{2,300})[\"']",
+    r"(?:(?P<quote>[\"'])(?P<path>[^\"']{2,300})(?P=quote)|(?P<var>[A-Za-z_$][\w$]*))",
     re.IGNORECASE | re.DOTALL,
 )
 API_CLIENT_NAME_RE = re.compile(r"(?:api|http|request|client|service|ajax|xhr)", re.IGNORECASE)
@@ -188,7 +228,40 @@ BACKEND_ENDPOINT_SUFFIX_RE = re.compile(
 PROBE_KIND_FALLBACK_LIMITS = {
     "standalone_variant": 20,
     "standalone_sensitive": 15,
+    "standalone_route": 25,
+    "standalone_generic": 20,
+    "contextual_endpoint": 40,
+    "declared_mount_endpoint": 40,
+    "client_base_endpoint": 30,
+    "client_base_namespace_endpoint": 60,
+    "direct_endpoint": 120,
 }
+
+# RG-DISC-006：探测顺序按证据等级分桶（不按分数），避免高分支先吃光预算。
+# 顺序对应 ARCHITECTURE §5.3，低值类型另有独立限额。
+PROBE_KIND_PRIORITY = {
+    "runtime_aligned_prefix_chain": 0,
+    "linked_api": 1,
+    # 同 bundle 内 client base + 拦截器前缀 + endpoint：证据强度与 linked_api 同级，
+    # 因为它复现的是拦截器里的真实重写逻辑（RG-COMPOSE-004）
+    "client_base_namespace_endpoint": 2,
+    "app_mounted_api": 2,
+    "inferred_api_prefix": 3,
+    "declared_mount_endpoint": 4,
+    "client_base_endpoint": 4,
+    "direct_endpoint": 5,
+    "contextual_endpoint": 6,
+    "standalone_sitemap": 7,
+    "standalone_robots": 8,
+    "standalone_api_prefix": 9,
+    "standalone_app_mount": 9,
+    "standalone_component": 25,
+    "standalone_generic": 20,
+    "standalone_route": 15,
+    "standalone_sensitive": 30,
+    "standalone_variant": 31,
+}
+DEFAULT_PROBE_PRIORITY = 18
 
 
 def _origin(base_url: str) -> str:
@@ -208,6 +281,9 @@ def normalize_fragment(value: str) -> str | None:
         parsed = urlsplit(raw if raw.startswith("/") else "/" + raw)
     path = re.sub(r"/{2,}", "/", parsed.path or "/")
     if any(token in path for token in ("${", "{{", "}}", "<", ">", "\\")):
+        return None
+    # `"/a,/b"` 这类是字符串字面量被当成路径（如 `"x,y".indexOf(url)`），不是真实 URL
+    if re.search(r",\s*/", path):
         return None
     if path.lower().endswith(NOISE_EXT) or any(prefix in path.lower() for prefix in NOISE_PREFIX):
         return None
@@ -382,17 +458,34 @@ def _runtime_aligned_prefix_anchors(
 
 
 def extract_path_evidence(text: str, source_url: str) -> list[PathEvidence]:
-    linked_prefixes = {
-        match.start("path"): f"client:{match.group('client').lower()}"
-        for match in CLIENT_BASE_RE.finditer(text)
-    }
-    linked_clients = {
-        match.group("client").lower()
-        for match in CLIENT_BASE_RE.finditer(text)
-    }
+    linked_prefixes: dict[int, str] = {}
+    linked_clients: set[str] = set()
+    client_bases: list[tuple[str, str, int]] = []
+    for match in CLIENT_BASE_RE.finditer(text):
+        client = match.group("client")
+        linked_clients.add(client.lower())
+        raw = match.group("path")
+        position = match.start("path")
+        if raw is None:
+            # baseURL 是变量：用同一文件内的字符串绑定还原（RG-BUG-002）
+            variable = match.group("var")
+            raw = resolve_string_binding(text, variable, match.start("var"))
+            position = match.start("var")
+        if not raw:
+            continue
+        if match.group("path") is not None and position >= 0:
+            linked_prefixes[position] = f"client:{client.lower()}"
+        client_bases.append((raw, client.lower(), position))
+    # RG-NOISE-005：AMD 模块名（define/require 依赖）不是业务路径
+    noise_spans = amd_noise_spans(text)
+    noise_source = is_i18n_source(source_url)
     evidence: dict[tuple[str, str, str, str], PathEvidence] = {}
     for rule in FRAGMENT_RULES:
         for match in rule.pattern.finditer(text):
+            if noise_spans and any(start <= match.start() <= end for start, end in noise_spans):
+                continue
+            if noise_source and rule.source_kind in {"route", "generic", "component"}:
+                continue
             raw = re.sub(r"\$\{[^{}]{1,200}\}", "EXPR", match.group("path"))
             if rule.source_kind == "route" and raw.startswith("#"):
                 raw = raw[1:]
@@ -438,11 +531,133 @@ def extract_path_evidence(text: str, source_url: str) -> list[PathEvidence]:
             previous = evidence.get(key)
             if previous is None or item.confidence > previous.confidence:
                 evidence[key] = item
-    return sorted(evidence.values(), key=lambda item: (-item.confidence, item.path, item.source_kind))
+
+    def add_item(item: PathEvidence) -> None:
+        key = (item.path, item.source_kind, item.method, item.relation_id)
+        previous = evidence.get(key)
+        if previous is None or item.confidence > previous.confidence:
+            evidence[key] = item
+
+    # RG-EXTRACT-002：薄封装调用 l("api/x") —— 关系来自包装函数体里的 client 实例
+    for raw, method, client, _wrapper, position in extract_wrapper_calls(text):
+        path = normalize_fragment(raw)
+        if not path:
+            continue
+        relation_id = f"client:{client.lower()}" if client else ""
+        add_item(
+            PathEvidence(
+                raw,
+                path,
+                "api_endpoint",
+                source_url,
+                method,
+                88 if relation_id else 85,
+                relation_id,
+                position,
+            )
+        )
+    # RG-EXTRACT-002：对象成员拼接 Api.user + "/list"
+    for raw in extract_object_member_paths(text):
+        path = normalize_fragment(raw)
+        if not path:
+            continue
+        add_item(PathEvidence(raw, path, "api_endpoint", source_url, "", 80, "", -1))
+    # RG-COMPOSE-001：显式声明的应用挂载前缀（publicPath / router base / basePath）
+    for mount in extract_mount_declarations(text):
+        normalized = normalize_fragment(mount)
+        if not normalized or normalized == "/":
+            continue
+        add_item(
+            PathEvidence(
+                mount,
+                normalized,
+                "app_mount",
+                source_url,
+                "",
+                90,
+                "",
+                -1,
+                "declared",
+            )
+        )
+    # RG-COMPOSE-004：axios client base（支持 `baseURL: 变量` 的间接写法）
+    for raw, client, position in client_bases:
+        path = normalize_fragment(raw)
+        if not path or path == "/":
+            continue
+        add_item(
+            PathEvidence(raw, path, "client_base", source_url, "", 92, f"client:{client}", position)
+        )
+    # RG-COMPOSE-004：请求拦截器按条件重写 URL 的前缀。
+    # relation_id 记录"所属 client 实例 + 触发条件"，用于把前缀绑定到同一个
+    # axios client，而不是同文件里的任意 baseURL。
+    for prefix, condition, owner, position in extract_interceptor_prefixes(text):
+        path = normalize_fragment(prefix)
+        if not path or path == "/":
+            continue
+        relation = f"interceptor:{owner}"
+        if condition:
+            relation += f"|cond:{condition}"
+        add_item(
+            PathEvidence(prefix, path, "interceptor_prefix", source_url, "", 90, relation, position)
+        )
+    # 同一路径若已有带显式方法的证据，丢掉同一文件内方法为空的重复项，
+    # 避免 POST 接口在候选里同时出现"带方法"和"方法未知"两份（RG-BUG-004）。
+    with_method = {
+        (item.source_url, item.path, item.relation_id)
+        for item in evidence.values()
+        if item.method
+    }
+    return sorted(
+        (
+            item
+            for item in evidence.values()
+            if item.method
+            or (item.source_url, item.path, item.relation_id) not in with_method
+        ),
+        key=lambda item: (-item.confidence, item.path, item.source_kind),
+    )
 
 
 def extract_js_fragments(text: str) -> list[str]:
     return sorted({item.path for item in extract_path_evidence(text, "")})
+
+
+def external_api_links(text: str, source_url: str, base_url: str) -> list[str]:
+    """RG-COMPOSE-003：把"异域 client baseURL + 同源 bundle 中的 endpoint"串成证据串。
+
+    只做证据标注，绝不请求异域主机（ARCHITECTURE 原则 1）。
+    """
+    items = extract_path_evidence(text, source_url)
+    bases: list[tuple[PathEvidence, str]] = []
+    by_relation: dict[str, list[str]] = {}
+    all_stems: list[str] = []
+    for item in items:
+        if item.source_kind == "api_prefix":
+            raw = item.raw.strip()
+            if raw.startswith(("http://", "https://", "//")):
+                absolute = raw if "://" in raw else "https:" + raw
+                if not _same_origin(absolute, base_url):
+                    bases.append((item, absolute.rstrip("/")))
+        elif item.source_kind == "api_endpoint":
+            all_stems.append(item.path)
+            if item.relation_id:
+                by_relation.setdefault(item.relation_id, []).append(item.path)
+    if not bases:
+        return []
+    links: set[str] = set()
+    for item, base in bases:
+        stems = sorted(set(by_relation.get(item.relation_id, [])))[:20]
+        if stems:
+            links.update(f"{base} + {stem}  (来源: {source_url})" for stem in stems)
+        else:
+            fallback = sorted(set(all_stems))[:10]
+            links.update(
+                f"{base} + {stem}  (同文件拼接，待人工确认；来源: {source_url})"
+                for stem in fallback
+            )
+            links.add(f"{base}  (异域 baseURL，来源: {source_url})")
+    return sorted(links)
 
 
 def _join_fragments(*paths: str) -> str:
@@ -529,6 +744,41 @@ def _context_prefixes(endpoint: PathEvidence, base_url: str) -> list[PathEvidenc
     return prefixes
 
 
+def _parse_interceptor_relation(relation_id: str) -> tuple[str, str]:
+    """解析 `interceptor:<owner>|cond:<needle>` → (owner, condition)。"""
+    body = relation_id[len("interceptor:") :] if relation_id.startswith("interceptor:") else ""
+    owner, _, tail = body.partition("|")
+    condition = tail[len("cond:") :] if tail.startswith("cond:") else ""
+    return owner, condition
+
+
+def _applicable_interceptor_prefixes(
+    prefixes,
+    endpoint_path: str,
+    client_owner: str = "",
+) -> list[PathEvidence]:
+    """按 client 归属与拦截器条件筛选适用于该 endpoint 的前缀。
+
+    - 只有当拦截器所属 client 与 baseURL 所属 client 一致时才组合（明确关联）；
+    - 条件命中则只用命中的；都不命中则退回无条件前缀。
+    """
+    conditional: list[PathEvidence] = []
+    fallback: list[PathEvidence] = []
+    lowered_path = endpoint_path.lower()
+    for item in prefixes:
+        owner, condition = _parse_interceptor_relation(item.relation_id)
+        # 能确定归属时要求一致；无法确定归属（未找到 .interceptors 挂载点）时放行
+        if client_owner and owner and owner != client_owner:
+            continue
+        if not condition:
+            fallback.append(item)
+        elif condition.lower() in lowered_path:
+            conditional.append(item)
+    if conditional:
+        return conditional
+    return fallback
+
+
 def _linked_api_parts(prefix: PathEvidence, endpoint: PathEvidence) -> bool:
     if prefix.source_url != endpoint.source_url:
         return False
@@ -604,6 +854,7 @@ def generate_discovery_candidates(
         ]
         if source_bonus:
             reasons.append("same source:+20")
+        methods = {item.method.upper() for item in parts if item.method}
         candidate = DiscoveryCandidate(
             url=url,
             score=score,
@@ -611,6 +862,8 @@ def generate_discovery_candidates(
             reasons=reasons,
             source_urls=sorted({item.source_url for item in parts if item.source_url}),
             candidate_kind=candidate_kind,
+            # 组合候选继承 endpoint 的显式方法（前缀本身没有方法）
+            method=methods.pop() if len(methods) == 1 else "",
         )
         previous = candidates.get(url)
         if previous is None or candidate.score > previous.score:
@@ -632,6 +885,8 @@ def generate_discovery_candidates(
         return 80 + item.confidence
 
     for item in items:
+        if item.source_kind in {"app_mount", "client_base", "interceptor_prefix"}:
+            continue  # 前缀类证据不是可请求路径，不能单独成候选
         kind = "direct_endpoint" if item.source_kind == "api_endpoint" else f"standalone_{item.source_kind}"
         add(
             (item,),
@@ -699,7 +954,9 @@ def generate_discovery_candidates(
             mounted_path = _join_fragments(context.path, endpoint.path)
             if mounted_path == endpoint.path:
                 continue
-            score = 420 if context.provenance == "target" else 405
+            # post9-review #11/#12：挂载候选必须排在显式 client base（linked_api 360）之下，
+            # 只作为"页面前缀/同源资产位置"的受控备选，避免抢走 direct_endpoint 预算。
+            score = 350 if context.provenance == "target" else 345
             add(
                 (context, endpoint),
                 0,
@@ -707,6 +964,95 @@ def generate_discovery_candidates(
                 (context.confidence, _endpoint_score(endpoint)),
                 candidate_kind="contextual_endpoint",
                 score_override=score,
+            )
+
+    # RG-COMPOSE-001：显式声明的挂载前缀（publicPath / router base / basePath）优先于页面前缀启发式，
+    # 但只在同 source bundle 内组合，且根候选保持不变。
+    declared_mounts: dict[str, list[PathEvidence]] = {}
+    for item in items:
+        if item.source_kind == "app_mount":
+            declared_mounts.setdefault(item.source_url, []).append(item)
+    for endpoint, _ in endpoints:
+        for mount in declared_mounts.get(endpoint.source_url, ()):
+            mount_prefix = mount.path.rstrip("/")
+            if not mount_prefix or endpoint.path == mount_prefix:
+                continue
+            if endpoint.path.startswith(mount_prefix + "/"):
+                continue
+            add(
+                (mount, endpoint),
+                0,
+                "declared application mount + endpoint",
+                (mount.confidence, _endpoint_score(endpoint)),
+                candidate_kind="declared_mount_endpoint",
+                score_override=355,
+            )
+
+    # RG-COMPOSE-004：同 bundle 内 axios client base + 拦截器前缀 + endpoint。
+    # 只在同一 source bundle 内组合（跨 bundle 组合属 ARCHITECTURE §5.5 禁止项）。
+    client_bases: dict[str, list[PathEvidence]] = {}
+    interceptor_prefixes: dict[str, list[PathEvidence]] = {}
+    for item in items:
+        if item.source_kind == "client_base":
+            client_bases.setdefault(item.source_url, []).append(item)
+        elif item.source_kind == "interceptor_prefix":
+            interceptor_prefixes.setdefault(item.source_url, []).append(item)
+
+    # `endpoints` 是全站 top-80 截断的结果，用它做组合会让声明了 client base 的
+    # 那个 bundle 里排名靠后的接口全部落选（实测：50 个接口只剩 27 个进入组合）。
+    # 因此组合改为"按声明文件分桶、每桶独立截断"，保证同 bundle 内一视同仁。
+    composable_endpoints: list[tuple[PathEvidence, int]] = []
+    for source_url in client_bases:
+        bucket = sorted(
+            (
+                (item, _endpoint_score(item))
+                for item in items
+                if item.source_url == source_url
+                and (
+                    item.source_kind == "api_endpoint"
+                    or (item.source_kind == "generic" and _path_depth(item.path) >= 2)
+                )
+            ),
+            key=lambda pair: (-pair[1], pair[0].path),
+        )[:80]
+        composable_endpoints.extend(bucket)
+
+    for endpoint, _ in composable_endpoints:
+        bases = client_bases.get(endpoint.source_url)
+        if not bases:
+            continue
+        for base in bases:
+            base_path = base.path.rstrip("/")
+            if not base_path or endpoint.path == base_path:
+                continue
+            if endpoint.path.startswith(base_path + "/"):
+                continue
+            client_owner = (
+                base.relation_id[len("client:") :]
+                if base.relation_id.startswith("client:")
+                else ""
+            )
+            prefixes = _applicable_interceptor_prefixes(
+                interceptor_prefixes.get(endpoint.source_url, ()),
+                endpoint.path,
+                client_owner,
+            )
+            for prefix in prefixes:
+                add(
+                    (base, prefix, endpoint),
+                    0,
+                    "同 client base + 拦截器前缀 + endpoint（同 bundle 范围）",
+                    (base.confidence, prefix.confidence, _endpoint_score(endpoint)),
+                    candidate_kind="client_base_namespace_endpoint",
+                    score_override=372,
+                )
+            add(
+                (base, endpoint),
+                0,
+                "client base + endpoint（同 bundle 范围，未经 client 实例确认）",
+                (base.confidence, _endpoint_score(endpoint)),
+                candidate_kind="client_base_endpoint",
+                score_override=340,
             )
 
     inferred_prefixes: dict[str, PathEvidence] = {}
@@ -756,7 +1102,19 @@ def generate_discovery_candidates(
                 score_override=440,
             )
 
-    return sorted(candidates.values(), key=lambda item: (-item.score, item.url))[:limit]
+    # 截断不能只按分数：高分低价值的直接路径（`/<endpoint>`）会把真正可用的
+    # 组合候选（`<client base>/<namespace>/<endpoint>`）挤出名单。
+    # 先按证据等级分桶选取，再按分数排序输出（RG-DISC-006 的同一条原则）。
+    ranked = sorted(
+        candidates.values(),
+        key=lambda item: (
+            PROBE_KIND_PRIORITY.get(item.candidate_kind, DEFAULT_PROBE_PRIORITY),
+            -item.score,
+            item.url,
+        ),
+    )
+    kept = ranked[:limit]
+    return sorted(kept, key=lambda item: (-item.score, item.url))
 
 
 def combine_fragments(fragments: list[str], base_url: str) -> list[str]:
@@ -842,14 +1200,16 @@ def expand_path_variants(endpoints: list[str], base_url: str) -> list[str]:
             continue
         for ext in BACKUP_EXTS:
             candidates.add(path + ext)
-        for ext in ARCHIVE_EXTS:
-            candidates.add(path + ext)
+        lowered_path = path.lower()
+        if lowered_path.endswith(ARCHIVE_ELIGIBLE_SUFFIXES):
+            for ext in ARCHIVE_EXTS:
+                candidates.add(path + ext)
         for source_ext, targets in ALT_EXT_MAP.items():
-            if path.lower().endswith(source_ext):
+            if lowered_path.endswith(source_ext):
                 stem = path[: -len(source_ext)]
                 for target_ext in targets:
                     candidates.add(stem + target_ext)
-        if "." in filename:
+        if lowered_path.endswith(MINIFIABLE_SUFFIXES):
             stem, ext = path.rsplit(".", 1)
             candidates.add(f"{stem}.min.{ext}")
             candidates.add(f"{stem}.{ext}.map")

@@ -22,6 +22,9 @@ class Options:
     discover: bool = False
     discovery_max_candidates: int = 300
     discovery_max_probes: int = 150
+    # RG-BUG-004：默认仍只发 GET/HEAD；显式开启后才用空 body POST 探测，
+    # 用于验证"业务接口全是 POST"的企业级 SPA（否则永远无法确认任何接口）。
+    probe_post: bool = False
     custom_base: str | None = None
 
 
@@ -71,6 +74,7 @@ class DiscoveryCandidate:
     reasons: list[str] = field(default_factory=list)
     source_urls: list[str] = field(default_factory=list)
     candidate_kind: str = "standalone"
+    method: str = ""
     baseline_url: str = ""
     probed: bool = False
     accepted: bool = False
@@ -80,6 +84,11 @@ class DiscoveryCandidate:
     content_type: str = ""
     error: str = ""
     uniform: bool = False
+    attempts: int = 0
+    redirect: str = ""
+    # RG-BUG-005：探针本身不确定（路径/方法未确认）时置位，
+    # 表示"这次 404 不能证明接口不存在"，供报告单列，避免被当成已验证阴性
+    inconclusive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +129,9 @@ class PageResult:
     findings: list[Finding] = field(default_factory=list)
     fingerprints: list[str] = field(default_factory=list)
     observed_by: list[str] = field(default_factory=lambda: ["http"])
+    attempts: int = 0
+    waf: list[str] = field(default_factory=list)
+    external_api_links: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -142,6 +154,9 @@ class ScanReport:
     findings: list[Finding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     external_evidence: list[str] = field(default_factory=list)  # post11: JS 中发现的外域/内网主机证据（不自动扫描）
+    external_api_links: list[str] = field(default_factory=list)  # v1.3.1: 异域 baseURL + endpoint 关联证据
+    waf: list[str] = field(default_factory=list)  # v1.3.1: WAF 指纹（雷池/Cloudflare/安全狗等）
+    request_stats: dict[str, int] = field(default_factory=dict)  # v1.3.1: 请求/重试/重置次数
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -43,7 +43,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             body = (
                 f'const routes = [{{path: "{self.route_path}"}}];\n'
                 f'const client = axios.create({{baseURL: "{self.api_prefix}"}});\n'
-                f'client.post("{self.endpoint_path}");\n'
+                # 只能是 GET：工具只发 GET/HEAD，POST 端点按策略只记证据不探测
+                f'client.get("{self.endpoint_path}");\n'
                 'fetch("/api/users?id=");\n'
                 '//# sourceMappingURL=app.js.map'
             ).encode()
@@ -178,7 +179,8 @@ class CoreTests(unittest.TestCase):
         methods = {(item.path, item.method) for item in evidence if item.source_kind == "api_endpoint"}
         self.assertIn(("/api/xhr", "GET"), methods)
         self.assertIn(("/api/jquery", "POST"), methods)
-        self.assertIn(("/api/ajax", ""), methods)
+        # RG-BUG-004：`$.ajax({method, url})` 的 method 是显式字面量，必须提取
+        self.assertIn(("/api/ajax", "GET"), methods)
 
     def test_source_map_embedded_sources_are_available_for_analysis(self) -> None:
         text = '{"version":3,"sources":["src/app.ts"],"sourcesContent":["fetch(\\"/api/from-map\\")"]}'
@@ -229,7 +231,11 @@ class CoreTests(unittest.TestCase):
             {"User-Agent": "test"},
             {"禁止扫描": "", "重复页面过滤": "OFF"},
         )
-        with patch.object(Scanner, "_request_get", return_value=(None, "SSLError: CERTIFICATE_VERIFY_FAILED")):
+        with patch.object(
+            Scanner,
+            "_request_get",
+            return_value=(None, "SSLError: CERTIFICATE_VERIFY_FAILED", 1),
+        ):
             report = scanner.scan("https://example.test/")
         self.assertEqual(report.discovery_candidates, [])
         self.assertEqual(report.endpoints, [])
@@ -345,7 +351,7 @@ class CoreTests(unittest.TestCase):
             scanner = Scanner(
                 Options(depth=1, threads=2, max_pages=10),
                 {"User-Agent": "test"},
-                {"绂佹鎵弿": "", "閲嶅椤甸潰杩囨护": "OFF"},
+                {"禁止扫描": "", "重复页面过滤": "OFF"},
             )
             report = scanner.scan(target)
             self.assertIn(f"http://127.0.0.1:{server.server_port}/", report.discovered_urls)

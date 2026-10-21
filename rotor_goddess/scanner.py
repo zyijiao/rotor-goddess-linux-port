@@ -20,9 +20,12 @@ from urllib3.exceptions import InsecureRequestWarning
 
 from .config import enabled
 from .discovery import (
+    DEFAULT_PROBE_PRIORITY,
     PROBE_KIND_FALLBACK_LIMITS,
+    PROBE_KIND_PRIORITY,
     SENSITIVE_PATHS,
     expand_path_variants,
+    external_api_links,
     extract_path_evidence,
     fetch_robots_paths,
     fetch_sitemap_paths,
@@ -35,7 +38,7 @@ from .extractors import (
     extract_javascript_references,
     extract_source_map_sources,
     is_javascript,
-    normalize_url,
+    normalize_url, is_vendor_source,
 )
 from .models import (
     DiscoveryCandidate,
@@ -49,7 +52,7 @@ from .models import (
     RuntimeRoute,
     ScanReport,
 )
-from .threats import fingerprint, match_threats
+from .threats import detect_waf, fingerprint, match_threats
 
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -177,6 +180,9 @@ class ProbeResult:
     title: str = ""
     is_html: bool = False
     error: str = ""
+    attempts: int = 0
+    redirect: str = ""
+    redirected: bool = False
 
 
 def _strip_cache_buster(url: str) -> str:
@@ -184,6 +190,15 @@ def _strip_cache_buster(url: str) -> str:
     if "&" in url and "?" not in url:
         url = url.replace("&", "?", 1)
     return url.rstrip("?&;")
+
+
+def _redirect_identity(location: str) -> str:
+    """Normalize a Location header into a comparable path+query signature."""
+    parts = urlsplit(location.strip())
+    path = parts.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"{path}?{parts.query}".lower() if parts.query else path.lower()
 
 
 def _url_identity(url: str) -> str:
@@ -216,6 +231,35 @@ class Scanner:
         # 统一响应指纹去重: {(origin, normalized_digest): [candidate, ...]}
         # 同一 host 下 >=3 个不同路径返回相同响应体 → 判定为统一响应（壳页/fallback）
         self._uniform_seen: dict[tuple[str, str], list[DiscoveryCandidate]] = {}
+        self._uniform_lock = threading.Lock()
+        # RG-HTTP-008：请求可观测性（尝试次数 / 连接重置比例）
+        self._stats_lock = threading.Lock()
+        self._stats: dict[str, int] = dict.fromkeys(self.STAT_KEYS, 0)
+
+    STAT_KEYS = ("requests", "retries", "transport_errors", "connection_resets", "redirect_loops")
+
+    def _reset_stats(self) -> None:
+        with self._stats_lock:
+            self._stats = dict.fromkeys(self.STAT_KEYS, 0)
+
+    def _stat(self, name: str, amount: int = 1) -> None:
+        with self._stats_lock:
+            self._stats[name] = self._stats.get(name, 0) + amount
+
+    def _adaptive_workers(self, base: int) -> int:
+        """RG-HTTP-008②：连接重置比例升高时自动降低并发，避免把目标打崩。"""
+        base = max(1, base)
+        with self._stats_lock:
+            requests = self._stats.get("requests", 0)
+            resets = self._stats.get("connection_resets", 0)
+        if requests < 20 or not resets:
+            return min(base, 20)
+        ratio = resets / requests
+        if ratio >= 0.25:
+            return max(1, min(20, base // 3))
+        if ratio >= 0.10:
+            return max(1, min(20, base // 2))
+        return min(base, 20)
 
     @staticmethod
     def _decode_body(raw: bytes, response: requests.Response) -> str:
@@ -301,29 +345,68 @@ class Scanner:
             self._local.session = session
         return session
 
-    def _request_get(self, url: str) -> tuple[requests.Response | None, str]:
-        """Perform a bounded GET retry sequence for transient transport failures."""
+    def _request_get(
+        self,
+        url: str,
+        allow_redirects: bool = True,
+        method: str = "GET",
+    ) -> tuple[requests.Response | None, str, int]:
+        """Perform a bounded retry sequence; returns (response, error, attempts).
+
+        `method="POST"` 只在显式开启 --probe-post 时使用：空 body、单次、不落盘响应体，
+        用于确认"业务接口全是 POST"的 SPA 是否真的存在该接口（RG-BUG-004）。
+        """
         last_error = ""
+        attempts = 0
         for attempt in range(MAX_REQUEST_RETRIES + 1):
+            attempts += 1
+            self._stat("requests")
+            if attempt:
+                self._stat("retries")
             try:
-                response = self._session().get(
-                    url,
-                    timeout=self.options.timeout,
-                    verify=self.options.verify_tls,
-                    allow_redirects=True,
-                    stream=True,
-                )
+                if method == "POST":
+                    response = self._session().post(
+                        url,
+                        json={},
+                        timeout=self.options.timeout,
+                        verify=self.options.verify_tls,
+                        allow_redirects=allow_redirects,
+                        stream=True,
+                    )
+                else:
+                    response = self._session().get(
+                        url,
+                        timeout=self.options.timeout,
+                        verify=self.options.verify_tls,
+                        allow_redirects=allow_redirects,
+                        stream=True,
+                    )
                 if response.status_code in RETRYABLE_STATUSES and attempt < MAX_REQUEST_RETRIES:
                     response.close()
                     time.sleep(0.25 * (2**attempt))
                     continue
-                return response, ""
+                return response, "", attempts
+            except requests.TooManyRedirects as exc:
+                # RG-DISC-004：重定向循环时改用 no-follow 重取，保留 3xx + Location 作为证据，
+                # 不再让整个变体族因基线失败被静默跳过。
+                self._stat("redirect_loops")
+                if allow_redirects:
+                    response, error, nested_attempts = self._request_get(
+                        url, allow_redirects=False, method=method
+                    )
+                    return response, error, attempts + nested_attempts
+                last_error = f"{type(exc).__name__}: {exc}"
+                break
             except requests.RequestException as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
+                self._stat("transport_errors")
+                lowered = last_error.lower()
+                if "reset" in lowered or "econnreset" in lowered or "connection aborted" in lowered:
+                    self._stat("connection_resets")
                 if attempt >= MAX_REQUEST_RETRIES:
                     break
                 time.sleep(0.25 * (2**attempt))
-        return None, last_error
+        return None, last_error, attempts
 
     def _fetch(self, url: str) -> tuple[PageResult, str]:
         if self.options.sleep:
@@ -337,7 +420,8 @@ class Scanner:
 
     def _fetch_once(self, url: str) -> tuple[PageResult, str]:
         page = PageResult(url=url)
-        response, request_error = self._request_get(url)
+        response, request_error, attempts = self._request_get(url)
+        page.attempts = attempts
         if request_error:
             page.error = request_error
             return page, ""
@@ -365,6 +449,18 @@ class Scanner:
                 text = self._decode_body(raw, response)
                 page.findings.extend(match_threats(response.url, text))
                 page.fingerprints.extend(fingerprint(dict(response.headers), text))
+                waf_hits = detect_waf(dict(response.headers), text)
+                if waf_hits:
+                    page.waf.extend(waf_hits)
+                    page.findings.append(
+                        Finding(
+                            "waf_detected",
+                            "info",
+                            response.url,
+                            ", ".join(waf_hits),
+                            "响应含 WAF/防护设备指纹：拦截页不等于目标无内容",
+                        )
+                    )
                 extraction_base = self.options.custom_base or response.url
                 if urlsplit(response.url).path.lower().endswith(".map"):
                     map_sources = extract_source_map_sources(text)
@@ -397,6 +493,9 @@ class Scanner:
                     page.endpoints.extend(sorted(endpoints))
                     page.parameters.extend(sorted(parameters))
                     page.javascript.extend(sorted(extract_javascript_references(text, extraction_base)))
+                    page.external_api_links.extend(
+                        external_api_links(text, response.url, extraction_base)
+                    )
                     if self.options.discover:
                         page.path_evidence.extend(extract_path_evidence(text, response.url))
                     if self.options.ai:
@@ -558,17 +657,20 @@ class Scanner:
         return findings
 
     def _probe_value(self, url: str) -> ProbeResult:
+        return self._probe_value_with_method(url, "GET")
+
+    def _probe_value_with_method(self, url: str, method: str) -> ProbeResult:
         for attempt in range(MAX_REQUEST_RETRIES + 1):
-            result = self._probe_value_once(url)
+            result = self._probe_value_once(url, method)
             if not result.error or attempt >= MAX_REQUEST_RETRIES:
                 return result
             time.sleep(0.25 * (2**attempt))
         return result
 
-    def _probe_value_once(self, url: str) -> ProbeResult:
-        response, request_error = self._request_get(url)
+    def _probe_value_once(self, url: str, method: str = "GET") -> ProbeResult:
+        response, request_error, attempts = self._request_get(url, method=method)
         if request_error:
-            return ProbeResult(error=request_error)
+            return ProbeResult(error=request_error, attempts=attempts)
         assert response is not None
         try:
             with response:
@@ -590,6 +692,9 @@ class Scanner:
                     text,
                     content_type,
                 )
+                redirect = ""
+                if 300 <= response.status_code < 400:
+                    redirect = response.headers.get("location", "") or ""
                 return ProbeResult(
                     status=response.status_code,
                     final_url=response.url,
@@ -600,13 +705,21 @@ class Scanner:
                     marker_digest=marker_digest,
                     title=title,
                     is_html=is_html,
+                    attempts=attempts,
+                    redirect=redirect,
+                    redirected=bool(redirect),
                 )
         except requests.RequestException as exc:
-            return ProbeResult(error=f"{type(exc).__name__}: {exc}")
+            return ProbeResult(error=f"{type(exc).__name__}: {exc}", attempts=attempts)
 
     @staticmethod
     def _matches_not_found(candidate: ProbeResult, baseline: ProbeResult) -> bool:
         if baseline.error or candidate.status != baseline.status:
+            return False
+        if getattr(candidate, "redirected", False) or getattr(baseline, "redirected", False):
+            # RG-DISC-004：重定向循环场景按 Location 签名比较，而不是直接判"基线不可用"
+            if getattr(candidate, "redirected", False) and getattr(baseline, "redirected", False):
+                return _redirect_identity(candidate.redirect) == _redirect_identity(baseline.redirect)
             return False
         if candidate.digest and candidate.digest == baseline.digest:
             return True
@@ -644,37 +757,121 @@ class Scanner:
     def _not_found_url(scope: str) -> str:
         return scope.rstrip("/") + f"/.rotor-not-found-{uuid.uuid4().hex}"
 
+    # 证据来源不确定的候选类型：路径是工具自己组合出来的，404 不能证明接口不存在
+    UNCERTAIN_KINDS = frozenset(
+        {
+            "client_base_endpoint",
+            "client_base_namespace_endpoint",
+            "contextual_endpoint",
+            "declared_mount_endpoint",
+            "inferred_api_prefix",
+        }
+    )
+
     def _probe_candidate(
         self,
         candidate: DiscoveryCandidate,
         baseline: ProbeResult,
     ) -> DiscoveryCandidate:
-        result = self._probe_value(candidate.url)
+        method = "GET"
+        if candidate.method and candidate.method not in {"GET", "HEAD"}:
+            # RG-BUG-004：默认仍不代发非幂等方法；显式 --probe-post 时用空 body 探测，
+            # 否则"业务接口全是 POST"的站点永远无法确认任何接口。
+            if not (self.options.probe_post and candidate.method == "POST"):
+                candidate.error = f"not probed: non-idempotent method {candidate.method}"
+                return candidate
+            method = "POST"
+        if method == "POST":
+            result = self._probe_value_with_method(candidate.url, "POST")
+        else:
+            result = self._probe_value(candidate.url)
         candidate.probed = True
+        candidate.attempts = getattr(result, "attempts", 0)
         candidate.status = result.status
         candidate.final_url = result.final_url
         candidate.length = result.length
         candidate.content_type = result.content_type
         candidate.error = result.error
-        if result.error or result.status is None or result.status in {404, 410} or result.status >= 500:
+        candidate.redirect = getattr(result, "redirect", "")
+        if method == "POST":
+            candidate.error = candidate.error or ""
+        # RG-DISC-009：探测失败必须写明原因，不能留空
+        if result.error:
+            return candidate
+        if result.status is None:
+            candidate.error = "no response status"
+            return candidate
+        if result.status in {404, 410}:
+            # RG-BUG-005：只有"运行时确认过的完整路径"上的 404 才能断言不存在。
+            # 组合/推断出来的路径上，404 说明不了任何问题——必须标成不确定，
+            # 否则报告会用一个假阴性主动劝退人工复核。
+            if candidate.candidate_kind in self.UNCERTAIN_KINDS or not candidate.method:
+                candidate.inconclusive = True
+                candidate.error = (
+                    f"http {result.status} (inconclusive: "
+                    f"{candidate.candidate_kind}, path/method not runtime-confirmed)"
+                )
+                return candidate
+            candidate.error = f"http {result.status} (not found)"
+            return candidate
+        if result.status >= 500:
+            candidate.error = f"http {result.status} (server error)"
+            return candidate
+        # 403/401/429 是"被拒/需授权/被限速"，不是接口可用性确认（设计禁令）
+        if result.status in {401, 403, 407}:
+            candidate.error = f"http {result.status} (access denied, not confirmed)"
+            return candidate
+        if result.status == 429:
+            candidate.error = "http 429 (rate limited, not confirmed)"
+            return candidate
+        if result.status == 405:
+            candidate.error = "http 405 (method not allowed)"
+            return candidate
+        if getattr(result, "redirected", False):
+            # 重定向本身不能作为接口有效性的确认（ARCHITECTURE 设计禁令）
+            candidate.error = (
+                f"redirect-only: {result.status} -> {result.redirect or '-'} "
+                "（未验证，需人工确认目标路径）"
+            )
             return candidate
         if self._matches_not_found(result, baseline):
             candidate.error = "matches not-found baseline"
             return candidate
-        if candidate.candidate_kind in {"linked_api", "app_mounted_api", "contextual_endpoint"} and result.is_html:
+        if (
+            candidate.candidate_kind
+            in {
+                "linked_api",
+                "app_mounted_api",
+                "contextual_endpoint",
+                "declared_mount_endpoint",
+                "client_base_endpoint",
+                "client_base_namespace_endpoint",
+            }
+            and result.is_html
+        ):
             candidate.error = "unexpected HTML for composed API"
             return candidate
         candidate.accepted = True
-        # 统一响应检测：不同路径返回同一响应体 >=3 次 → 壳页/fallback，全部降级
-        if result.status == 200 and (result.normalized_digest or result.digest):
+        # 统一响应检测：不同路径返回同一响应体 >=3 次 → 壳页/fallback，撤销 accepted。
+        # 只对 GET/HEAD 生效：空 body 的 POST 对任何接口都是**非法请求**，
+        # 各接口回同一句"参数无效"是正常的，不能当成壳页否定掉（RG-BUG-004 实测）。
+        if (
+            method in {"GET", "HEAD"}
+            and result.status == 200
+            and (result.normalized_digest or result.digest)
+        ):
             digest = result.normalized_digest or result.digest
             origin = (urlsplit(candidate.url).hostname or "").lower()
-            bucket = self._uniform_seen.setdefault((origin, digest), [])
-            bucket.append(candidate)
-            if len(bucket) >= 3:
-                for prev in bucket:
-                    prev.uniform = True
-                    prev.error = f"uniform response: {len(bucket)} 个路径返回相同响应体（壳页/fallback）"
+            with self._uniform_lock:
+                bucket = self._uniform_seen.setdefault((origin, digest), [])
+                bucket.append(candidate)
+                if len(bucket) >= 3:
+                    for prev in bucket:
+                        prev.uniform = True
+                        prev.accepted = False
+                        prev.error = (
+                            f"uniform response: {len(bucket)} 个路径返回相同响应体（壳页/fallback）"
+                        )
         return candidate
 
     @staticmethod
@@ -777,7 +974,7 @@ class Scanner:
                 batch.append(asset)
             if not batch:
                 continue
-            with ThreadPoolExecutor(max_workers=self.options.threads) as pool:
+            with ThreadPoolExecutor(max_workers=self._adaptive_workers(self.options.threads)) as pool:
                 futures = {pool.submit(self._fetch, asset.url): asset for asset in batch}
                 for future in as_completed(futures):
                     asset = futures[future]
@@ -823,6 +1020,9 @@ class Scanner:
         page.endpoints.extend(sorted(endpoints))
         page.parameters.extend(sorted(parameters))
         page.javascript.extend(sorted(extract_javascript_references(observation.body, observation.url)))
+        page.external_api_links.extend(
+            external_api_links(observation.body, observation.url, observation.url)
+        )
         if self.options.discover:
             page.path_evidence.extend(
                 replace(item, provenance="runtime_script")
@@ -919,7 +1119,7 @@ class Scanner:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
             raise RuntimeError(
-                "璇峰畨瑁呭彲閫変緷璧? pip install -e '.[dynamic]' && playwright install firefox"
+                "请安装可选依赖: pip install -e '.[dynamic]' && playwright install firefox"
             ) from exc
 
         observations: dict[tuple[str, str, str, str], DynamicObservation] = {}
@@ -1065,11 +1265,40 @@ class Scanner:
         queued_keys = {_url_identity(url) for url in queued}
         to_probe: list[DiscoveryCandidate] = []
         kind_probe_counts: dict[str, int] = {}
-        for candidate in candidates:
+        # RG-DISC-006：按证据等级分桶排序后再分配预算；分数只做桶内次序，
+        # 避免 contextual/低值类型把 direct_endpoint 的预算吃光。
+        probe_order = sorted(
+            candidates,
+            key=lambda item: (
+                PROBE_KIND_PRIORITY.get(item.candidate_kind, DEFAULT_PROBE_PRIORITY),
+                -item.score,
+                item.url,
+            ),
+        )
+        verified_pages = {
+            _url_identity(page.final_url or page.url): page
+            for page in report.pages
+            if page.status is not None and page.status < 400 and not page.error
+        }
+        for candidate in probe_order:
             if _url_identity(candidate.url) in queued_keys:
-                candidate.accepted = True
-                candidate.error = "already discovered"
+                # 排队 ≠ 已验证：只有真的抓成功过、且方法安全，才算已发现
+                page = verified_pages.get(_url_identity(candidate.url))
+                if page is not None and (not candidate.method or candidate.method in {"GET", "HEAD"}):
+                    candidate.accepted = True
+                    candidate.status = page.status
+                    candidate.error = "already fetched as page"
+                else:
+                    candidate.error = "already queued (not verified)"
                 continue
+            # 只发 GET/HEAD。POST/PUT/DELETE 等只作为证据记录，绝不代发
+            # （除非显式 --probe-post：仅 POST、空 body、单次）
+            if candidate.method and candidate.method not in {"GET", "HEAD"}:
+                if not (self.options.probe_post and candidate.method == "POST"):
+                    candidate.error = (
+                        f"not probed: non-idempotent method {candidate.method}"
+                    )
+                    continue
             fallback_limit = PROBE_KIND_FALLBACK_LIMITS.get(candidate.candidate_kind)
             current_kind_count = kind_probe_counts.get(candidate.candidate_kind, 0)
             if fallback_limit is not None and current_kind_count >= fallback_limit:
@@ -1081,7 +1310,7 @@ class Scanner:
             else:
                 candidate.error = "not probed: discovery budget"
 
-        workers = min(max(1, self.options.threads), 20)
+        workers = self._adaptive_workers(self.options.threads)
         scope_urls = {
             self._baseline_scope(candidate.url, base_url): ""
             for candidate in to_probe
@@ -1103,7 +1332,12 @@ class Scanner:
             baseline = baselines[scope]
             candidate.baseline_url = scope_urls[scope]
             if baseline.error:
-                candidate.error = f"baseline unavailable: {baseline.error}"
+                reason = (
+                    "redirect_loop_baseline"
+                    if "TooManyRedirects" in baseline.error
+                    else "baseline_unavailable"
+                )
+                candidate.error = f"{reason}: {baseline.error}"
                 continue
             valid_probes.append((candidate, baseline))
 
@@ -1116,13 +1350,63 @@ class Scanner:
                 future.result()
 
         report.discovery_candidates.extend(candidates)
-        accepted = [item.url for item in candidates if item.probed and item.accepted and item.url not in queued]
+        accepted = [
+            item.url
+            for item in candidates
+            if item.probed and item.accepted and not item.uniform and item.url not in queued
+        ]
         report.endpoints.extend(accepted)
+        uniform_count = sum(1 for item in candidates if item.uniform)
         print(
             f"    路径证据={len(evidence)} 候选={len(candidates)} "
-            f"基线={len(baselines)} 已探测={len(valid_probes)} 有效={len(accepted)}"
+            f"基线={len(baselines)} 已探测={len(valid_probes)} 有效={len(accepted)} "
+            f"壳页={uniform_count}"
         )
         return accepted
+
+    @staticmethod
+    def _filter_vendor_endpoints(report: ScanReport) -> list[str]:
+        """第三方库 bundle 里的宽泛字符串只保留为证据，不进入接口清单。
+
+        只剔除「全部证据都来自 vendor chunk、置信度≤60、未验证、非 API 形态」的路径；
+        根路径、已抓取页面、已验证接口、API 形态路径一律保留。
+        """
+        pages = {_url_identity(page.final_url or page.url) for page in report.pages}
+        accepted = {
+            _url_identity(item.url)
+            for item in report.discovery_candidates
+            if item.probed and item.accepted
+        }
+        evidence: dict[str, list[EndpointEvidence]] = {}
+        for item in report.endpoint_evidence:
+            evidence.setdefault(_url_identity(item.url), []).append(item)
+        api_shaped = re.compile(
+            r"(?i)/(?:api|rest|graphql|gateway|rpc|service)s?(?:/|$)|"
+            r"\.(?:do|action|jsp|json)(?:$|\?)"
+        )
+        kept: list[str] = []
+        for url in report.endpoints:
+            identity = _url_identity(url)
+            path = urlsplit(url).path
+            records = evidence.get(identity)
+            if (
+                not records
+                or identity in pages
+                or identity in accepted
+                or path in {"", "/"}
+                or api_shaped.search(path)
+            ):
+                kept.append(url)
+                continue
+            if all(
+                is_vendor_source(item.source_url)
+                and (item.confidence or 0) <= 60
+                and not item.verified
+                for item in records
+            ):
+                continue
+            kept.append(url)
+        return kept
 
     @staticmethod
     def _finalize_endpoint_evidence(report: ScanReport) -> None:
@@ -1205,6 +1489,7 @@ class Scanner:
             raise ValueError(f"无法识别目标 URL: {target!r}")
         root_host = (urlsplit(normalized).hostname or "").lower()
         report = ScanReport(target=normalized, started_utc=utc_now())
+        self._reset_stats()
         queue: list[tuple[str, int]] = [(normalized, 0)]
         queued = {normalized}
         visited: set[str] = set()
@@ -1223,7 +1508,7 @@ class Scanner:
             if not batch:
                 continue
 
-            with ThreadPoolExecutor(max_workers=self.options.threads) as pool:
+            with ThreadPoolExecutor(max_workers=self._adaptive_workers(self.options.threads)) as pool:
                 futures = {pool.submit(self._fetch, url): (url, depth) for url, depth in batch}
                 for future in as_completed(futures):
                     _, depth = futures[future]
@@ -1301,7 +1586,7 @@ class Scanner:
                 remaining = max(0, self.options.max_pages - len(visited))
                 to_fetch = discovered[:remaining]
                 if to_fetch:
-                    with ThreadPoolExecutor(max_workers=self.options.threads) as pool:
+                    with ThreadPoolExecutor(max_workers=self._adaptive_workers(self.options.threads)) as pool:
                         futures = {pool.submit(self._fetch, url): url for url in to_fetch}
                         for future in as_completed(futures):
                             url = futures[future]
@@ -1343,6 +1628,16 @@ class Scanner:
                     external_seen.add(normalized)
                     report.external_evidence.append(normalized)
         report.external_evidence = sorted(external_seen)
+        # RG-COMPOSE-003 / RG-FP-007 / RG-HTTP-008：聚合跨域关联、WAF 指纹与请求可观测性
+        waf_seen: set[str] = set()
+        external_links: set[str] = set()
+        for page in report.pages:
+            waf_seen.update(page.waf)
+            external_links.update(page.external_api_links)
+        report.waf = sorted(waf_seen)
+        report.external_api_links = sorted(external_links)
+        with self._stats_lock:
+            report.request_stats = dict(self._stats)
         endpoint_urls: dict[str, str] = {}
         for url in report.endpoints:
             if (
@@ -1353,7 +1648,9 @@ class Scanner:
             stripped = _strip_cache_buster(url)
             endpoint_urls.setdefault(_url_identity(stripped), stripped)
         report.endpoints = sorted(endpoint_urls.values())
+        # 先构建证据，再按证据来源过滤：vendor bundle 的宽泛串不进接口清单
         self._finalize_endpoint_evidence(report)
+        report.endpoints = self._filter_vendor_endpoints(report)
         seen: set[tuple[str, str, str]] = set()
         unique_findings: list[Finding] = []
         for finding in report.findings:
@@ -1372,7 +1669,12 @@ class Scanner:
         入口被拒（403/401/429）或传输失败（TLS/连接/重定向循环）时，报告必须明确说明，
         不能产出无解释的空报告误导使用者。
         """
-        entry_pages = [page for page in report.pages if page.url == report.target or page.url == urlsplit(report.target)._replace(fragment="").geturl()]
+        target_without_fragment = urlunsplit(urlsplit(report.target)._replace(fragment=""))
+        entry_pages = [
+            page
+            for page in report.pages
+            if page.url == report.target or page.url == target_without_fragment
+        ]
         if not entry_pages:
             for page in report.pages:
                 if page.final_url and urlsplit(page.final_url).path == urlsplit(report.target).path:
@@ -1380,9 +1682,9 @@ class Scanner:
         if entry_pages:
             page = entry_pages[0]
             if page.status in (401, 403, 407):
-                return "blocked_entry"
+                return "blocked_by_waf" if report.waf else "blocked_entry"
             if page.status == 429:
-                return "blocked_entry"
+                return "blocked_by_waf" if report.waf else "blocked_entry"
             if page.error and any(
                 marker in page.error
                 for marker in ("SSLError", "ConnectionError", "Timeout", "TooManyRedirects", "Max retries")

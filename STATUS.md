@@ -4,7 +4,7 @@
 > 其它文档只描述「是什么」和「为什么」，不再各自维护待办清单。
 >
 > 更新时机：每次发版前（配合 `CHANGELOG.md`），或某条状态发生变化时。
-> 最后核对：2026-10-20（逐条对 `rotor_goddess/*.py` 实际代码核验，非照抄旧文档）
+> 最后核对：2026-10-21（v1.3.2：真实站点复测暴露的 5 个缺陷 + 3 个次生缺陷全部修复；逐条对 `rotor_goddess/*.py` 核验）
 
 **图例**：`❌ 未实现` ｜ `🟡 部分` ｜ `✅ 已实现` ｜ `❓ 待核` ｜ `🚫 明确不做`
 
@@ -12,92 +12,70 @@
 
 ## 一、未完成（按优先级）
 
-### P1 — 应用挂载上下文前缀关联 ★最高优先
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-COMPOSE-001 |
-| 现象 | 根路径候选 404，加挂载前缀后 200 |
-| 典型证据 | `/common/unlockUserCode` → 404<br>`/factoryResource/common/unlockUserCode` → 200 |
-| 已复发 | **4 次**：`sfx` / `alm` / `jycloud` / `pandian` |
-| 代码状态 | ❌ 未实现 |
-| 危害 | 是 endpoint 召回率的最大杀手，批量浪费探测预算 |
-| 验收标准 | ① 根候选与挂载候选**同时保留**<br>② 挂载前缀必须来自显式配置/源码位置/运行时证据，**不能**用页面前缀无脑改写<br>③ 回归覆盖 4 个已知形态 |
-| 注意 | 根相对路径在浏览器语义里可能是合法根 API，盲目改写会制造新误报 |
-
-### P1 — 封装函数调用的 API 识别
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-EXTRACT-002 |
-| 现象 | 业务代码用 `l("api")` / `r("api")` 这类封装发请求，工具看不到字面量 |
-| 损失 | dataView 漏 **76** 个接口；seepln 漏 **68** 个（`Api.X + "path"` 拼接） |
-| 代码状态 | ❌ 未实现 |
-| 验收标准 | 识别常见 wrapper 模式，或提供可配置的 wrapper 规则；不靠函数名硬猜 |
-
-### P1 — 跨域 baseURL 关联
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-COMPOSE-003 |
-| 现象 | 前端与后端分属不同域（`app.js` 常量 → 后端域名）时，接口全部漏掉 |
-| 案例 | dataView → `weixin.zsins.com` / `10.10.12.174:7007` |
-| 代码状态 | 🟡 `external_evidence` 能标注外域，但**不做 baseURL 关联** |
-| 边界 | 按既定政策，外域只标注**不自动扫描**；这里的「关联」指把证据串起来提示人工确认，不是自动跟进 |
-
-### P1 — 重定向基线
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-DISC-004 |
-| 现象 | 基线请求 `TooManyRedirects` 时，整个变体族被静默跳过 |
-| 代码状态 | ❌ 未实现（`TooManyRedirects` 目前只用于 `entry_status` 判定） |
-| 验收标准 | ① 基线与候选都用 no-follow 模式重试<br>② 记录 `redirect_loop_baseline` / `baseline_unavailable` 等明确原因<br>③ 不得仅凭 302 判定接口有效 |
-
-### P1 — i18n / AMD 噪声过滤
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-NOISE-005 |
-| 案例 | `jsResource_*.js` 误报 5 条；`select2` AMD 模块名 38 条噪声 |
-| 代码状态 | ❓ 未逐条验证 |
-
-### P2 — direct_endpoint 分档探测
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-DISC-006 |
-| 现象 | 高价值的 direct_endpoint 和低价值变体共享同一预算 |
-| 代码状态 | ❌ 无优先级配额 |
-| 约束 | POST/登录类接口在拿到安全请求形状前**只作证据不探测**（见「明确不做」） |
-
-### P2 — WAF 指纹识别
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-FP-007 |
-| 案例 | `image.zsins.com` 部署雷池 SafeLine，工具未识别，把 WAF 拦截当"无内容" |
-| 代码状态 | ❌ 未实现 |
-
-### P2 — 请求可观测性（RG-HTTP-001 遗留）
-
-| 项 | 内容 |
-|---|---|
-| 编号 | RG-HTTP-008 |
-| 内容 | ① 报告记录每个请求的实际尝试次数<br>② 按主机连接重置比例动态降低并发 |
-| 代码状态 | ❌ 未实现（重试本身已实现，见已修表） |
-
-### P3 — 待真实环境验收
-
-| 编号 | 内容 | 状态 |
-|---|---|---|
-| RG-JS-002 | 独立 JS 资产队列 + 运行时路由 | 🟡 已实现，**待 Kali Playwright 实跑** |
-| RG-DISC-003 | SPA fallback 候选污染修复（post5） | 🟡 待多站点验收 |
-| RG-DISC-004b | 跨 bundle API 前缀重建（post6） | 🟡 待多站点验收 |
+**当前没有 P1 / P2 代码待办。** v1.3.2 已修掉复测暴露的全部缺陷（见第二节 A），v1.3.1 已把此前 11 条全部落地（见第二节），
+剩下的是「真实环境复核」这类动作，不是代码缺陷，见第四节。
 
 ---
 
-## 二、已完成（留索引，详情见 `CHANGELOG.md`）
+## 二 A、v1.3.2 本轮完成（复测暴露的 5 个缺陷 + 3 个次生缺陷）
+
+来源 `RotorGoddess-output-combined/10.28.0.23/TOOL-DEFECTS-10.28.0.23.md`（站点记录，不在本仓库）：
+拿一份已人工分析透的站点当基准，反向验证工具本身。
+全部修复都基于**可复用的语法形态**，未硬编码任何站点路径。
+
+| 编号 | 缺陷 | 修复位置 | 验证 |
+|---|---|---|---|
+| RG-BUG-001 | webpack chunk 解析返回 0（压缩器把 `.u` 提升成裸命名函数） | `extractors.py`：`WEBPACK_BARE_FUNCTION_RE` + `_matching_brace()` + `_webpack_expression_candidates()` | 靶站 11/11（原 0/11）；5 形态单测 |
+| RG-BUG-002 | client base 取不到（点号链 `c.a.create` / 变量 `baseURL:s`） | `discovery.py` `CLIENT_BASE_RE` + `extractors.py` `resolve_string_binding()` | 3 形态单测 |
+| RG-BUG-003 | 拦截器前缀完全未解析 | `extractors.py` `extract_interceptor_prefixes()` + `discovery.py` `_applicable_interceptor_prefixes()` | 靶站还原 `/api/external`（cond `login/`）与 `/api/internal`，归属 client `l` |
+| RG-BUG-004 | method 全空（axios 配置对象相邻字面量未覆盖） | `discovery.py` 两条 `FragmentRule` + 去重 | 靶站 POST 已验证 0 → 39 |
+| RG-BUG-005 | 组合路径的 404 谎报 "not found" | `models.py` `inconclusive` + `scanner.py` `UNCERTAIN_KINDS` + `reporting.py` 新增列 | 靶站 48 条标为不确定 |
+| 次生 ① | 候选截断纯按分数，组合候选被挤出 | `discovery.py` 生成阶段先按 `PROBE_KIND_PRIORITY` 分桶再排序 | 靶站 `exec/HANDLE/A` 由漏 → 命中 |
+| 次生 ② | 全局 top-80 导致声明 client base 的 bundle 接口整批落选 | `discovery.py` `composable_endpoints`（按声明文件分桶） | 靶站同 bundle 组合候选 27 → 77 |
+| 次生 ③ | 空 body POST 回同一句"参数无效"被当壳页撤销 | `scanner.py` 统一响应检测只对 GET/HEAD 生效 | 靶站壳页误杀 14 → 0 |
+
+复测（同一目标 v1.3.1 → v1.3.2）：接口 93→259、候选已验证 1→40、POST 已验证 0→39、请求 405→440。
+`106 passed, 1 skipped`。
+
+## 二、v1.3.1 本轮完成（11 条待办 + 3 条审计项）
+
+| 编号 | 项 | 实现要点 | 验收 |
+|---|---|---|---|
+| RG-COMPOSE-001 | 应用挂载上下文前缀 | `extract_mount_declarations()` 读 publicPath / `__webpack_require__.p` / router base / `createWebHistory`；`app_mount` 证据 → `declared_mount_endpoint`（同 bundle 组合）；`contextual_endpoint` 保留为受控备选 | 根候选与挂载候选同时存在；4 种已知形态由 `test_v131_features` 覆盖 |
+| RG-EXTRACT-002 | 封装函数调用的 API | `extract_wrapper_definitions/calls`：只看函数体是否把形参当 URL，不按函数名猜方法；`Api.user + "/list"` → `extract_object_member_paths` | 靶站 `/gateway/wrapped/*`、`/user/list` 由漏报变命中 |
+| RG-COMPOSE-003 | 跨域 baseURL 关联 | `external_api_links()` 输出「异域 base + 同 bundle endpoint」证据串，进报告 `external_api_links`，**不请求异域** | 单测覆盖 weixin/dataViewApi 形态 |
+| RG-DISC-004 | 重定向基线 | `TooManyRedirects` → no-follow 重取；Location 签名比较；`redirect_loop_baseline` / `baseline_unavailable` / `redirect-only` 三种明确原因 | 单测：同 Location 判 not-found，异 Location 标 redirect-only 且不判有效 |
+| RG-NOISE-005 | i18n / AMD 噪声 | `amd_noise_spans()` 跳过 `define/require` 依赖；i18n 来源不产 `route`/`generic` | 单测（select2 模块名、i18n 路由） |
+| RG-DISC-006 | direct_endpoint 分档探测 | `PROBE_KIND_PRIORITY` 按证据等级分桶；`PROBE_KIND_FALLBACK_LIMITS` 增加 direct/contextual/declared 配额 | 单测校验桶序与配额 |
+| RG-FP-007 | WAF 指纹识别 | `detect_waf()` 覆盖雷池/Cloudflare/阿里云盾/腾讯云/ModSecurity/Imperva/F5/安全狗/360/AWS/宝塔/创宇盾；`blocked_by_waf` 入口状态 + HTML 警示卡 | 端到端：403 + `CF-RAY` → `blocked_by_waf` |
+| RG-HTTP-008 | 请求可观测性 | 每次请求 `attempts` 入报告；`request_stats` 五项计数；`_adaptive_workers()` 按 RST 比例降并发 | 端到端：`attempts>=1`、`requests>0`；单测三档并发 |
+| RG-JS-002 | 独立 JS 队列 + 运行时路由 | 既有实现 | ✅ **Kali + Playwright(firefox) 实跑通过**：内联 fetch 与运行时脚本体 endpoints 均命中 |
+| RG-DISC-003 | SPA fallback 候选污染 | 既有实现（soft-404 + uniform） | 本地回归覆盖；内网多站点可再复核 |
+| RG-DISC-004b | 跨 bundle API 前缀重建 | 既有实现（`inferred_api_prefix`） | 本地回归覆盖；内网多站点可再复核 |
+| RG-EXTRACT-003 | 变体生成边界 | `.zip/.tar.gz` 只对可打包产物；`.min/.map` 只对 `.js/.css` | 单测：`robots.txt.zip` 不再生成 |
+| RG-DISC-009 | 探测拒绝原因留空 | 404/5xx/无状态码/重定向分别写原因 | 端到端：拒绝候选 `error` 非空 |
+| RG-DISC-010 | uniform 壳页未剔出 endpoints | 命中 uniform 后 `accepted=False`，不进 endpoints 与回扫 | 单测：3 条同响应体全部 `accepted=False` |
+| RG-DISC-011 | 挂载候选抢预算 | `contextual_endpoint` 420/405 → 350/345，低于 `linked_api` (360)，探测顺序排到 direct 之后 | 单测：contextual.score < linked.score |
+| RG-HTTP-009 | `_uniform_seen` 跨线程无锁 | `threading.Lock()` 保护 | 代码核验 |
+| RG-QA-001 | pytest 静默跑旧副本 | `pyproject.toml` 加 `pythonpath = ["."]` | 本轮实测：新测试导入失败暴露该问题 |
+| RG-HTTP-010 | 非 GET 接口被代发 | 候选新增 `method`；POST/PUT/DELETE 默认只记证据，`_discover` 与 `_probe_candidate` 双重拦截；**v1.3.2 起 `--probe-post` 可显式开启空 body 单次 POST 探测**（默认仍关闭） | 端到端：请求日志中无 `/api/remove`；开 `--probe-post` 后靶站 39 个 POST 接口验证成功 |
+| RG-HTTP-011 | 403/401/405/429 被当确认 | 分别写 `access denied` / `method not allowed` / `rate limited`，全部 `accepted=False` | 单测四种状态码 |
+| RG-NOISE-006 | vendor bundle 垃圾串进接口清单 | 证据驱动过滤：vendor chunk + 置信度≤60 + 未验证 + 非 API 形态 → 不列入 endpoints（证据保留） | 内网靶站 227→92；单测 |
+| RG-DISC-013 | 排队候选冒充已验证 | 只接受抓取成功（<400）且 GET/HEAD 的页面；POST/未抓取记 `already queued (not verified)` | 端到端：404 链接不再被判有效 |
+| RG-EXTRACT-004 | webpack chunk 解析失效 | 重写 `_webpack_chunk_filenames()`：模板化还原，支持压缩写法、任意形参、`\|\|` 回退、两种 map 顺序 | 单测 4 形态；旧实现压缩后 URL 全错 |
+
+### 另外修复的编码事故（审计发现，非文档遗留）
+
+| 项 | 位置 |
+|---|---|
+| 错误信息 GBK 乱码 | `scanner.py` 动态扫描依赖提示 |
+| 测试 settings key 含私有区字符 | `tests/test_core.py`（「禁止扫描」「重复页面过滤」） |
+| 测试硬编码绝对路径 | `tests/test_post11_features.py` |
+| 默认 UA 版本漂移 | `config.py`（写死 `1.2.6.post3`） |
+
+---
+
+## 三、历史已完成（索引，详情见 `CHANGELOG.md`）
 
 | 问题 | 修复版本 | 关键实现 |
 |---|---|---|
@@ -108,32 +86,43 @@
 | 入口 403 输出无解释空报告 | post11 | `entry_status` |
 | Monaco / CSS / vendor secret 误报 | post11 | `_source_aware_severity` |
 | 外域与内网主机被误扫描 | post11 | `external_evidence`（只标注） |
-| **私钥 JSEncrypt 误报** | **已有** | `_is_valid_private_key_payload()`：base64 严格解码 + DER SEQUENCE / `openssh-key-v1` 校验 |
-| **findings 缺定位字段** | **已有** | `models.py` 的 `source_url` + `position` |
+| 私钥 JSEncrypt 误报 | 已有 | `_is_valid_private_key_payload()` |
+| findings 缺定位字段 | 已有 | `source_url` + `position` |
 | `hardcoded_crypto_key` Vue 表格列误报 | post12 | `_is_object_property_context()`（456→5） |
 | 壳页统一响应验证失真 | post12 | `uniform` + `_matches_not_found`（87→13） |
 | `sql_error` 命中 vendor | post12 | 降级为 info |
 
-> ⚠️ 表中加粗两行是本次（2026-10-20）**对代码核验后才确认已修**的。
-> `POST9_FOLLOWUPS.md` 与 `PHASE-SUMMARY.md` 仍把它们标为未修，属文档滞后，以本表为准。
+---
+
+## 四、发版后需真实环境复核（动作，不是代码待办）
+
+| 项 | 怎么做 |
+|---|---|
+| 内网授权点 before/after | 同一参数跑 v1.3.0（`/tmp/rg-baseline` 或 tag `v1.3.0`）与 v1.3.1，对比 `endpoints` / `verified` / `uniform` / `findings` |
+| 已知漏报形态 | `/common/unlockUserCode` → 挂载前缀；dataView 的 `l("api")` 封装；seepln 的 `Api.X + "path"` |
+| WAF 站点 | 雷池（`image.zsins.com` 形态）确认 `blocked_by_waf` 而不是空报告 |
+| 重定向站点 | 确认 `redirect_loop_baseline` / `redirect-only` 出现在候选 `error` 里 |
 
 ---
 
-## 三、明确不做（避免以后被重复当 bug 提）
+## 五、明确不做（避免以后被重复当 bug 提）
 
 | 做法 | 决定 | 理由 |
 |---|---|---|
 | 从函数名推断 HTTP method（`save*`→POST） | 🚫 | 会降低报告可信度；只从显式语法提取，未解析的保持空 |
+| 默认代发 POST 探测接口 | 🚫 | 非幂等请求可能改数据；只能由使用者显式 `--probe-post` 开启，且限于空 body / 单次 / 不落盘响应体 |
 | 自动探测 JS 中出现的外域 / 内网 IP | 🚫 | 扫描范围只能是命令行指定的唯一目标 |
 | 清空 Vue Router 守卫 / 改 `meta.auth` | 🚫 | 改变目标行为即污染证据；只能只读调用 `getRoutes()` |
 | 用全局关键词黑名单压 finding | 🚫 | 会漏掉真实的 first-party secret；必须来源感知降级 |
 | 把未探测候选标记为已验证 | 🚫 | 违背证据原则 |
 | 为某个站点硬编码路径 | 🚫 | 规则必须基于可复用的证据关系 |
 | 用单个 Webpack 大正则冒充"支持 Webpack" | 🚫 | 应拆分多策略，各自带置信度 |
+| 把 WAF 拦截页当作"目标无内容" | 🚫 | 必须有指纹与独立状态（v1.3.1 已实现） |
+| 仅凭 3xx 判定接口有效 | 🚫 | 重定向只记录证据，不升级为 verified |
 
 ---
 
-## 四、维护规则
+## 六、维护规则
 
 1. **只有本文件维护待办**。其它文档出现「待处理 / 待办 / TODO」应改为指向本文件。
 2. 状态变化时**改这一格**，不要新开文档。

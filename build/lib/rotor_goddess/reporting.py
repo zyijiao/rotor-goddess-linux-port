@@ -36,13 +36,17 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         "<tr>"
         f"<td>{item.score}</td>"
         f"<td>{html.escape(item.candidate_kind)}</td>"
+        f"<td>{html.escape(item.method or '-')}</td>"
         f"<td>{'yes' if item.probed else 'no'}</td>"
         f"<td>{'yes' if item.accepted else 'no'}</td>"
         f"<td>{item.status if item.status is not None else '-'}</td>"
+        f"<td>{item.attempts}</td>"
+        f"<td>{'YES' if item.inconclusive else 'no'}</td>"
         f"<td><a href='{html.escape(item.url, quote=True)}'>{html.escape(item.url)}</a></td>"
         f"<td><code>{html.escape(' + '.join(item.components))}</code></td>"
         f"<td>{html.escape('; '.join(item.reasons))}</td>"
         f"<td><code>{html.escape(item.baseline_url)}</code></td>"
+        f"<td>{html.escape(item.redirect)}</td>"
         f"<td>{html.escape(item.error)}</td>"
         "</tr>"
         for item in report.discovery_candidates
@@ -51,9 +55,10 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         "<tr>"
         f"<td>{page.status if page.status is not None else '-'}</td>"
         f"<td><a href='{html.escape(page.final_url or page.url, quote=True)}'>{html.escape(page.final_url or page.url)}</a></td>"
-        f"<td>{page.length}</td><td>{html.escape(page.title)}</td>"
+        f"<td>{page.length}</td><td>{page.attempts}</td><td>{html.escape(page.title)}</td>"
         f"<td>{html.escape(', '.join(page.observed_by))}</td>"
         f"<td>{html.escape(', '.join(page.fingerprints))}</td>"
+        f"<td>{html.escape(', '.join(page.waf))}</td>"
         f"<td>{html.escape(page.error)}</td>"
         "</tr>"
         for page in report.pages
@@ -95,13 +100,33 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
                 f"(<code>{html.escape(report.entry_status)}</code>)：目标入口返回 401/403/429 或 TLS/连接失败。"
                 "此结果不表示目标无接口——请尝试授权会话、已验证的入口变体或不同路径。</div>"
             )
+        elif report.entry_status == "blocked_by_waf":
+            status_card = (
+                "<div class='card' style='border:2px solid #f59e0b'>🛡️ 入口被防护设备拦截 "
+                f"(<code>{html.escape(report.entry_status)}</code>)：识别到 "
+                f"{html.escape(', '.join(report.waf))}。拦截页不是「目标没东西」，"
+                "请换入口变体、授权会话或调整来源/UA 后重试。</div>"
+            )
         elif report.entry_status == "no_evidence":
             status_card = (
                 "<div class='card' style='border:2px solid #fbbf24'>ℹ️ 无证据 "
                 f"(<code>{html.escape(report.entry_status)}</code>)：扫描完成但未发现接口/脚本/路由证据。</div>"
             )
+    waf_card = ""
+    if report.waf:
+        waf_card = (
+            "<div class='card' style='border:2px solid #f59e0b'>🛡️ WAF/防护指纹："
+            f"<code>{html.escape(', '.join(report.waf))}</code></div>"
+        )
     external_rows = "\n".join(
         f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.external_evidence
+    )
+    external_api_rows = "\n".join(
+        f"<tr><td><code>{html.escape(item)}</code></td></tr>" for item in report.external_api_links
+    )
+    stats = report.request_stats or {}
+    stats_cards = "".join(
+        f"<div class='card'>{html.escape(name)} {value}</div>" for name, value in stats.items()
     )
     document = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Rotor Goddess Linux Report</title>
@@ -115,11 +140,13 @@ code{{white-space:pre-wrap;word-break:break-all}} .summary{{display:flex;gap:1re
 <h1>Rotor Goddess Linux 扫描报告</h1>
 <p>目标：<code>{html.escape(report.target)}</code></p>
 {status_card}
-<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div><div class="card">接口 {len(report.endpoints)}</div><div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">错误 {len(report.errors)}</div></div>
+{waf_card}
+<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div><div class="card">接口 {len(report.endpoints)}</div><div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
 <h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
+<h2>异域 baseURL 关联证据（RG-COMPOSE-003，仅串联不扫描）</h2><table><thead><tr><th>关联</th></tr></thead><tbody>{external_api_rows}</tbody></table>
 <h2>威胁匹配</h2><table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>说明</th></tr></thead><tbody>{findings}</tbody></table>
-<h2>路径发现候选</h2><table><thead><tr><th>分数</th><th>类型</th><th>已探测</th><th>有效</th><th>状态</th><th>URL</th><th>组成</th><th>理由</th><th>基线</th><th>备注</th></tr></thead><tbody>{candidates}</tbody></table>
-<h2>页面</h2><table><thead><tr><th>状态</th><th>URL</th><th>长度</th><th>标题</th><th>观测方式</th><th>指纹</th><th>错误</th></tr></thead><tbody>{pages}</tbody></table>
+<h2>路径发现候选</h2><p><small>「不确定」列标 YES 表示该候选的 404 不能证明接口不存在（路径/方法未获运行时确认，RG-BUG-005）。</small></p><table><thead><tr><th>分数</th><th>类型</th><th>方法</th><th>已探测</th><th>有效</th><th>状态</th><th>尝试</th><th>不确定</th><th>URL</th><th>组成</th><th>理由</th><th>基线</th><th>重定向</th><th>备注</th></tr></thead><tbody>{candidates}</tbody></table>
+<h2>页面</h2><table><thead><tr><th>状态</th><th>URL</th><th>长度</th><th>尝试</th><th>标题</th><th>观测方式</th><th>指纹</th><th>WAF</th><th>错误</th></tr></thead><tbody>{pages}</tbody></table>
 <h2>只读运行时路由</h2><table><thead><tr><th>框架</th><th>模式</th><th>模板</th><th>路由</th><th>URL</th><th>来源 frame</th></tr></thead><tbody>{runtime_routes}</tbody></table>
 <h2>接口与路径证据</h2><table><thead><tr><th>已验证</th><th>置信度</th><th>来源类型</th><th>方法</th><th>URL</th><th>来源</th><th>备注</th></tr></thead><tbody>{endpoint_rows}</tbody></table>
 </body></html>"""

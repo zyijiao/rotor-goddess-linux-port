@@ -76,6 +76,11 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--discover-max-candidates", type=int, default=300)
     result.add_argument("--discover-max-probes", type=int, default=150)
+    result.add_argument(
+        "--probe-post",
+        action="store_true",
+        help="allow empty-body POST probes for POST-only APIs (default: never send non-idempotent requests)",
+    )
     result.add_argument("--settings", type=Path, default=data_root / "settings.txt")
     result.add_argument("--headers", type=Path, default=data_root / "headers.txt")
     result.add_argument("--output", type=Path, default=Path("RotorGoddess-output"))
@@ -155,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             discover=args.discover,
             discovery_max_candidates=max(1, args.discover_max_candidates),
             discovery_max_probes=max(1, args.discover_max_probes),
+            probe_post=bool(args.probe_post),
             custom_base=str(legacy.get("custom_base", args.custom_base)) if legacy.get("custom_base", args.custom_base) else None,
         )
         print(f"[*] 扫描目标: {target} depth={options.depth} threads={options.threads}")

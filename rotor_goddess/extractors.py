@@ -25,18 +25,40 @@ JAVASCRIPT_REFERENCE_RE = re.compile(
 WEBPACK_PUBLIC_PATH_RE = re.compile(
     r"(?:__webpack_require__|[$A-Za-z_][$\w]*)\.p\s*=\s*[\"'](?P<path>[^\"']*)[\"']"
 )
-WEBPACK_CHUNK_FUNCTION_RE = re.compile(
-    r"(?:__webpack_require__|[$A-Za-z_][$\w]*)\.u\s*=",
-    re.IGNORECASE,
+WEBPACK_CHUNK_ASSIGN_RE = re.compile(
+    r"(?:__webpack_require__|[$A-Za-z_][$\w]*)\.u\s*=\s*"
+    r"(?:function\s*\((?P<param_fn>[^)]*)\)\s*\{"
+    r"|(?:\((?P<param_arrow>[^)]*)\)|(?P<param_bare>[$A-Za-z_][$\w]*))\s*=>)\s*"
+    r"(?P<expr>[^;]{0,800})",
+    re.IGNORECASE | re.DOTALL,
 )
-WEBPACK_MAP_RE = re.compile(
-    r"\{(?P<body>(?:\s*(?:\d+|[\"'][^\"']+[\"'])\s*:\s*[\"'][^\"']+[\"']\s*,?){1,})\}"
-    r"\s*\[\s*[$A-Za-z_][$\w]*\s*\]"
+WEBPACK_MAP_LOOKUP_RE = re.compile(
+    r"(?P<map>\{[^{}]{1,800}\})\s*\[\s*(?P<index>[$A-Za-z_][$\w]*)\s*\]"
+)
+# RG-BUG-001：压缩器常把 `__webpack_require__.u` 提升成独立命名函数，
+# 此时不存在 `xxx.u =` 赋值形式，必须能从裸函数体里还原 chunk 名。
+WEBPACK_BARE_FUNCTION_RE = re.compile(
+    r"function\s+(?P<fname>[A-Za-z_$][\w$]*)\s*\(\s*(?P<fparams>[^)]{0,200})\)\s*"
+    r"(?P<brace>\{)\s*return\s+",
+    re.DOTALL,
 )
 WEBPACK_MAP_ITEM_RE = re.compile(
     r"(?:^|,)\s*(?P<key>\d+|[\"'][^\"']+[\"'])\s*:\s*[\"'](?P<value>[^\"']+)[\"']"
 )
-WEBPACK_PREFIX_RE = re.compile(r"\breturn\s+[\"'](?P<prefix>[^\"']*)[\"']\s*\+")
+WEBPACK_STRING_RE = re.compile(r"""(["'])(?P<text>(?:\\.|(?!\1).)*)\1""")
+VENDOR_SOURCE_RE = re.compile(
+    r"(?i)(?:chunk[-_.]?vendors?|chunk[-_.]?libs?|chunk[-_.]?commons?|vendor|polyfills?|"
+    r"element[-_.]?ui|monaco|codemirror|echarts|three|antd|lodash|moment|jquery|bootstrap|"
+    r"layui|vue(?:\.min)?|react(?:-dom)?|angular|axios|core-js|regenerator)"
+)
+
+
+def is_vendor_source(url: str) -> bool:
+    """判断脚本是否来自第三方库 bundle（只用于给证据降级，不用于跳过整份文件）。"""
+    lowered = url.lower()
+    return bool(VENDOR_SOURCE_RE.search(lowered)) or "/vendor/" in lowered or "/lib/" in lowered
+
+
 NOISE_EXT = (
     ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".swf", ".mp4", ".webm", ".mp3",
@@ -114,6 +136,13 @@ def extract_from_script(text: str, base: str) -> tuple[set[str], set[str], set[s
     # 变量拼接路径（修复 baseUrl+"/path" 前缀丢失）+ 相对 host 根片段
     endpoints |= extract_concat_paths(text, base)
     endpoints |= extract_root_relative(text, base)
+    # RG-EXTRACT-002：薄封装调用（l("api/x")）与对象成员拼接（Api.user + "/list"）
+    for raw_path in extract_object_member_paths(text):
+        if url := normalize_url(raw_path, base):
+            endpoints.add(url)
+    for raw_path, *_meta in extract_wrapper_calls(text):
+        if url := normalize_url(raw_path, base):
+            endpoints.add(url)
     for source_map in SOURCE_MAP_RE.findall(text):
         if url := normalize_url(source_map, base):
             urls.add(url)
@@ -252,7 +281,10 @@ def extract_root_relative(text: str, base: str) -> set[str]:
     results: set[str] = set()
     parts_base = urlsplit(base)
     root = f"{parts_base.scheme}://{parts_base.netloc}/"
+    noise = amd_noise_spans(text)
     for match in ROOT_REL_RE.finditer(text):
+        if any(start <= match.start() <= end for start, end in noise):
+            continue
         raw = match.group("path").rstrip("),;}")
         if len(raw) < 2:
             continue
@@ -272,36 +304,136 @@ def extract_root_relative(text: str, base: str) -> set[str]:
     return results
 
 
+def _webpack_expression_candidates(text: str) -> list[tuple[str, str]]:
+    """收集"可能是 chunk 文件名构造函数"的 (形参名, 拼接表达式)。
+
+    两条策略，各自独立：
+      A. `xxx.u = function(...){...}` / 箭头函数（webpack5 / 未压缩写法）
+      B. 裸命名函数 `function o(e){return ...}`（压缩器把 `.u` 提升后的写法，RG-BUG-001）
+
+    策略 B 会产生大量噪声，由调用方用"表达式里确实有 {map}[形参] 查表"来过滤，
+    这样既不依赖函数名，也不会把无关函数当成 chunk 映射。
+    """
+    candidates: list[tuple[str, str]] = []
+    for match in WEBPACK_CHUNK_ASSIGN_RE.finditer(text):
+        param = (
+            match.group("param_fn")
+            or match.group("param_arrow")
+            or match.group("param_bare")
+            or "e"
+        )
+        param = param.split(",")[0].strip()
+        expression = re.sub(r"^\s*return\s*", "", match.group("expr")).strip()
+        candidates.append((param, expression))
+    for match in WEBPACK_BARE_FUNCTION_RE.finditer(text):
+        param = _first_parameter(match.group("fparams") or "")
+        if not param:
+            continue
+        # 用大括号配对截断函数体：压缩代码里 return 表达式后面常紧跟下一个函数，
+        # 用 `[^;]+` 会一路吞到下一个分号（RG-BUG-001 实测）。
+        close = _matching_brace(text, match.start("brace"))
+        if close < 0:
+            continue
+        candidates.append((param, text[match.end() : close].strip()))
+    return candidates
+
+
+def _chunk_expression_uses_param(expression: str, param: str) -> bool:
+    """表达式必须形如 `{...}[param]` 查表，才可能是 chunk 名构造函数。"""
+    if not param:
+        return False
+    for lookup in WEBPACK_MAP_LOOKUP_RE.finditer(expression):
+        if lookup.group("index") == param:
+            return True
+    return False
+
+
+def _webpack_chunk_filenames(text: str) -> list[str]:
+    """把 chunk 名构造函数还原成具体文件名。
+
+    支持 `__webpack_require__.u = ...` 赋值写法与压缩后的裸命名函数写法，
+    `function(e){return ...}` / `e => ...` / `(e) => ...` 三种形态，
+    任意形参名，`({id:hash}[e] || e)` 形式的回退，以及 id/hash 两种 map 顺序。
+    """
+    for param, expression in _webpack_expression_candidates(text):
+        if not _chunk_expression_uses_param(expression, param):
+            continue
+        filenames = _reduce_chunk_expression(expression, param)
+        if filenames:
+            return filenames
+    return []
+
+
+def _reduce_chunk_expression(expression: str, param: str) -> list[str]:
+    """把单条拼接表达式按 map 查表求值成文件名列表。"""
+    maps: list[dict[str, str]] = []
+
+    def replace_lookup(lookup: re.Match[str]) -> str:
+        maps.append(_parse_webpack_map(lookup.group("map").strip("{}")))
+        return f"\x00{len(maps) - 1}\x00"
+
+    template = WEBPACK_MAP_LOOKUP_RE.sub(replace_lookup, expression)
+    if not maps:
+        return []
+
+    def evaluate(part: str, key: str) -> str | None:
+        part = part.strip().rstrip("}").strip()
+        while part.startswith("(") and part.endswith(")"):
+            part = part[1:-1].strip()
+        if not part:
+            return ""
+        placeholder = re.fullmatch(r"\x00(\d+)\x00", part)
+        if placeholder:
+            return maps[int(placeholder.group(1))].get(key)
+        if part == param:
+            return key
+        string = WEBPACK_STRING_RE.fullmatch(part)
+        if string:
+            return string.group("text")
+        if re.fullmatch(r"[\w$.]+\.p", part):  # publicPath 由外层单独解析
+            return ""
+        return None
+
+    keys: set[str] = set()
+    for item in maps:
+        keys.update(item)
+    filenames: list[str] = []
+    for key in sorted(keys):
+        pieces: list[str] = []
+        for raw_part in template.split("+"):
+            part = raw_part.strip()
+            while part.startswith("(") and part.endswith(")"):
+                part = part[1:-1].strip()
+            if "||" in part:
+                # ({id:name}[e] || e)：map 里有就用名字，没有就退回 id
+                value = None
+                for option in part.split("||"):
+                    value = evaluate(option, key)
+                    if value is not None:
+                        break
+            else:
+                value = evaluate(part, key)
+            if value is None:
+                pieces = []  # 无法静态求值，整条丢弃，避免拼出假路径
+                break
+            pieces.append(value)
+        if pieces:
+            filenames.append("".join(pieces))
+    return filenames
+
+
+
 def _extract_webpack_chunk_references(text: str, base: str) -> set[str]:
-    marker = WEBPACK_CHUNK_FUNCTION_RE.search(text)
-    if not marker:
+    filenames = _webpack_chunk_filenames(text)
+    if not filenames:
         return set()
-    chunk_function = text[marker.start() : marker.start() + 6000]
     public_match = WEBPACK_PUBLIC_PATH_RE.search(text)
     public_path = public_match.group("path") if public_match else ""
     public_base = normalize_url(public_path or "./", base)
     if not public_base:
         return set()
-
-    maps = [
-        _parse_webpack_map(match.group("body"))
-        for match in WEBPACK_MAP_RE.finditer(chunk_function)
-    ]
-    maps = [item for item in maps if item]
-    if not maps:
-        return set()
-    prefix_match = WEBPACK_PREFIX_RE.search(chunk_function)
-    prefix = prefix_match.group("prefix") if prefix_match else ""
-    names = maps[0]
-    hashes = maps[1] if len(maps) > 1 else {}
-    keys = names.keys() & hashes.keys() if hashes else names.keys()
     references: set[str] = set()
-    for key in keys:
-        name = names.get(key, key)
-        filename = f"{prefix}{name}"
-        if hashes:
-            filename += f".{hashes[key]}"
-        filename += ".js"
+    for filename in filenames:
         if url := normalize_url(filename, public_base):
             references.add(url)
     return references
@@ -315,7 +447,17 @@ def extract_javascript_references(text: str, base: str) -> set[str]:
         if (url := normalize_url(match.group("path"), base))
     }
     references.update(_extract_webpack_chunk_references(text, base))
-    return {url for url in references if is_javascript(url)}
+    return {
+        url
+        for url in references
+        if is_javascript(url) and not _is_suffix_like_js(url)
+    }
+
+
+def _is_suffix_like_js(url: str) -> bool:
+    """过滤 `.chunk.js` / `.js` 这类由正则误当路径的纯后缀片段。"""
+    name = urlsplit(url).path.rsplit("/", 1)[-1]
+    return name.startswith(".") or name in {"js", "mjs"}
 
 
 def extract_source_map_sources(text: str) -> list[str]:
@@ -333,3 +475,390 @@ def extract_source_map_sources(text: str) -> list[str]:
 def is_javascript(url: str, content_type: str = "") -> bool:
     path = urlsplit(url).path.lower()
     return bool(JS_RE.search(path)) or "javascript" in content_type.lower()
+
+
+# ===== v1.3.1：封装函数 / 对象成员拼接 / AMD 噪声 / 挂载声明 / i18n 来源 =====
+# RG-EXTRACT-002：业务代码常用 l("api/x") / r("api/x") 这类薄封装发请求，字面量本身在
+# 调用处而不在 fetch/axios 处。识别依据必须是**函数体里确实把某个形参当作 URL 使用**
+# （结构证据），不按函数名猜 HTTP 方法（ARCHITECTURE 原则 3 / STATUS 明确不做）。
+
+_WRAPPER_FUNCTION_RE = re.compile(
+    r"(?:function\s+(?P<fname>[A-Za-z_$][\w$]*)\s*\((?P<fparams>[^)]{0,200})\)\s*\{)"
+    r"|(?:(?:const|let|var)\s+(?P<vname>[A-Za-z_$][\w$]*)\s*=\s*function\s*"
+    r"\((?P<vparams>[^)]{0,200})\)\s*\{)"
+    r"|(?:(?:const|let|var)\s+(?P<aname>[A-Za-z_$][\w$]*)\s*=\s*"
+    r"(?:\((?P<aparams>[^)]{0,200})\)|(?P<asingle>[A-Za-z_$][\w$]*))\s*=>)",
+    re.DOTALL,
+)
+_CLIENT_CALL_RE = re.compile(
+    r"(?P<client>[A-Za-z_$][\w$]*)\s*\.\s*"
+    r"(?P<method>get|post|put|delete|patch|request)\s*\(\s*"
+    r"(?P<arg>[A-Za-z_$][\w$]*)\s*[,)]",
+    re.IGNORECASE,
+)
+_FETCH_CALL_RE = re.compile(r"\bfetch\s*\(\s*(?P<arg>[A-Za-z_$][\w$]*)\s*[,)]")
+_XHR_OPEN_RE = re.compile(
+    r"\.open\s*\(\s*[\"'](?P<method>[A-Z]+)[\"']\s*,\s*(?P<arg>[A-Za-z_$][\w$]*)\s*[,)]",
+    re.IGNORECASE,
+)
+_URL_PROPERTY_RE = re.compile(r"\burl\s*:\s*(?P<arg>[A-Za-z_$][\w$]*)\s*[,}]")
+_AXIOS_DIRECT_RE = re.compile(r"\baxios\s*\(\s*(?P<arg>[A-Za-z_$][\w$]*)\s*[,)]")
+
+_OBJECT_LITERAL_RE = re.compile(
+    r"\b(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*=\s*\{(?P<body>[^{}]{1,4000})\}",
+    re.DOTALL,
+)
+_OBJECT_PAIR_RE = re.compile(
+    r"(?:^|,)\s*(?P<key>[A-Za-z_$][\w$]*|[\"'][^\"']{1,60}[\"'])\s*:\s*"
+    r"[\"'](?P<path>/?[A-Za-z0-9_./?=&%~-]{1,300})[\"']"
+)
+_MEMBER_CONCAT_RE = re.compile(
+    r"\b(?P<name>[A-Za-z_$][\w$]*)\s*\.\s*(?P<key>[A-Za-z_$][\w$]*)\s*\+\s*"
+    r"[\"'](?P<frag>[^\"']{1,200})[\"']"
+)
+
+_AMD_CALL_RE = re.compile(r"\b(?:define|require)(?:\.\w+)?\s*\(", re.IGNORECASE)
+_MOUNT_DECL_RE = re.compile(
+    r"(?:(?:publicPath|__webpack_public_path__|basePath|contextPath|mountPath)\s*[:=]\s*"
+    r"[\"'](?P<p1>[^\"']{0,200})[\"'])"
+    r"|(?:(?<![\w.])base\s*:\s*[\"'](?P<p2>[^\"']{0,200})[\"'])"
+    r"|(?:createWebHistory\s*\(\s*[\"'](?P<p3>[^\"']{0,200})[\"'])"
+    r"|(?:createWebHashHistory\s*\(\s*[\"'](?P<p4>[^\"']{0,200})[\"'])"
+    r"|(?:(?:__webpack_require__|[$A-Za-z_][$\w]*)\.p\s*=\s*[\"'](?P<p5>[^\"']{0,200})[\"'])",
+    re.IGNORECASE,
+)
+I18N_SOURCE_RE = re.compile(
+    r"(?:^|/)(?:i18n|lang|langs|locale|locales|messages|translations)(?:/|\.|$)",
+    re.IGNORECASE,
+)
+_ABSOLUTE_MOUNT_RE = re.compile(r"^https?://[^/]+(?P<path>/[^?#]*)?$", re.IGNORECASE)
+_ASSET_MOUNT_TAIL_RE = re.compile(
+    r"/(?:static|assets|dist|build|public|js|javascript|css|resource|resources)/?$",
+    re.IGNORECASE,
+)
+
+
+def _matching_paren(text: str, open_index: int, limit: int = 6000) -> int:
+    """返回与 text[open_index] == '(' 配对的右括号位置，失败返回 -1。"""
+    if open_index >= len(text) or text[open_index] != "(":
+        return -1
+    depth = 0
+    for index in range(open_index, min(len(text), open_index + limit)):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _function_body(text: str, match: re.Match[str]) -> tuple[str, int]:
+    """取函数/箭头函数体文本；返回 (body, body_start)。"""
+    start = match.end()
+    if match.group("aname"):
+        cursor = start
+        while cursor < len(text) and text[cursor] in " \t\r\n":
+            cursor += 1
+        if cursor < len(text) and text[cursor] == "{":
+            end = _matching_brace(text, cursor)
+            if end < 0:
+                return "", cursor
+            return text[cursor + 1 : end], cursor + 1
+        end = text.find(";", cursor)
+        if end < 0:
+            end = min(len(text), cursor + 400)
+        return text[cursor:end], cursor
+    end = _matching_brace(text, start - 1)
+    if end < 0:
+        return "", start
+    return text[start:end], start
+
+
+def _matching_brace(text: str, open_index: int, limit: int = 6000) -> int:
+    if open_index < 0 or open_index >= len(text) or text[open_index] != "{":
+        # 箭头函数体可能没有大括号，由调用方处理
+        return -1
+    depth = 0
+    for index in range(open_index, min(len(text), open_index + limit)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _first_parameter(params: str) -> str:
+    for item in params.split(","):
+        name = item.strip().lstrip(".").strip()
+        if name:
+            return name
+    return ""
+
+
+def _request_usage(body: str, param: str) -> tuple[str, str]:
+    """判断函数体是否把 param 当作请求 URL；返回 (client, method)。"""
+    if not body or not param:
+        return "", ""
+    for match in _CLIENT_CALL_RE.finditer(body):
+        if match.group("arg") == param:
+            client = match.group("client")
+            if client.lower() == "axios":
+                return "", match.group("method").upper()
+            return client, match.group("method").upper()
+    for match in _XHR_OPEN_RE.finditer(body):
+        if match.group("arg") == param:
+            return "", match.group("method").upper()
+    for match in _URL_PROPERTY_RE.finditer(body):
+        if match.group("arg") == param:
+            return "", ""
+    if any(match.group("arg") == param for match in _FETCH_CALL_RE.finditer(body)):
+        return "", "GET"
+    if any(match.group("arg") == param for match in _AXIOS_DIRECT_RE.finditer(body)):
+        return "", ""
+    return "", ""
+
+
+def extract_wrapper_definitions(text: str) -> dict[str, dict[str, str]]:
+    """识别"把形参当 URL 用"的薄封装函数。
+
+    返回 {函数名: {"client": 客户端变量名或空, "method": 显式方法或空, "param": 形参名}}。
+    """
+    definitions: dict[str, dict[str, str]] = {}
+    for match in _WRAPPER_FUNCTION_RE.finditer(text):
+        name = match.group("fname") or match.group("vname") or match.group("aname")
+        if not name or len(name) > 40:
+            continue
+        params = match.group("fparams") or match.group("vparams") or match.group("aparams") or ""
+        if match.group("asingle"):
+            params = match.group("asingle")
+        param = _first_parameter(params)
+        body, _ = _function_body(text, match)
+        client, method = _request_usage(body, param)
+        if not method and not client:
+            continue
+        definitions[name] = {"client": client, "method": method, "param": param}
+        if len(definitions) >= 200:
+            break
+    return definitions
+
+
+def extract_wrapper_calls(text: str) -> list[tuple[str, str, str, str, int]]:
+    """返回封装调用中的字面量路径：[(path, method, client, wrapper_name, position), ...]。"""
+    definitions = extract_wrapper_definitions(text)
+    if not definitions:
+        return []
+    names = sorted(definitions, key=len, reverse=True)
+    alternation = "|".join(re.escape(name) for name in names)
+    call_re = re.compile(
+        rf"(?<![\w$.])(?P<name>{alternation})\s*\(\s*[\"'`](?P<path>[^\"'`]{{2,300}})[\"'`]"
+    )
+    results: list[tuple[str, str, str, str, int]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for match in call_re.finditer(text):
+        definition = definitions.get(match.group("name"))
+        if not definition:
+            continue
+        path = match.group("path")
+        if not path.startswith(("/", "./", "../")) and "/" not in path:
+            continue
+        key = (path, definition["method"], definition["client"])
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(
+            (path, definition["method"], definition["client"], match.group("name"), match.start())
+        )
+        if len(results) >= 200:
+            break
+    return results
+
+
+def extract_object_member_paths(text: str) -> set[str]:
+    """组合 Apix.member + "/frag" 形式的接口路径（RG-EXTRACT-002 seepln 案例）。
+
+    只处理"对象字面量成员值本身是路径"的关系证据，不做跨对象猜测。
+    """
+    maps: dict[str, dict[str, str]] = {}
+    for match in _OBJECT_LITERAL_RE.finditer(text):
+        pairs: dict[str, str] = {}
+        for pair in _OBJECT_PAIR_RE.finditer(match.group("body")):
+            key = pair.group("key").strip("\"'")
+            value = pair.group("path")
+            if not value.startswith("/"):
+                value = "/" + value
+            if value == "/":
+                continue
+            pairs[key] = value
+        if pairs:
+            maps[match.group("name")] = pairs
+    if not maps:
+        return set()
+    results: set[str] = set()
+    for match in _MEMBER_CONCAT_RE.finditer(text):
+        pairs = maps.get(match.group("name"))
+        if not pairs:
+            continue
+        base = pairs.get(match.group("key"))
+        if not base:
+            continue
+        frag = match.group("frag").strip()
+        if not frag or any(char in frag for char in "(){}[];,${}"):
+            continue
+        combined = base.rstrip("/") + "/" + frag.lstrip("/")
+        results.add(re.sub(r"/{2,}", "/", combined))
+        if len(results) >= 200:
+            break
+    return results
+
+
+def amd_noise_spans(text: str) -> list[tuple[int, int]]:
+    """返回 define() / require() 调用区间：其中的模块名不是业务路径（RG-NOISE-005）。"""
+    spans: list[tuple[int, int]] = []
+    for match in _AMD_CALL_RE.finditer(text):
+        open_index = text.find("(", match.start())
+        if open_index < 0:
+            continue
+        close_index = _matching_paren(text, open_index)
+        if close_index < 0:
+            close_index = min(len(text), open_index + 2000)
+        spans.append((open_index, close_index))
+        if len(spans) >= 400:
+            break
+    return spans
+
+
+def extract_mount_declarations(text: str) -> set[str]:
+    """提取显式挂载前缀（publicPath / router base / basePath / createWebHistory）。
+
+    只保留形似应用挂载点的路径：以 "/" 开头、非 "/"、去掉静态资源尾巴。
+    """
+    mounts: set[str] = set()
+    for match in _MOUNT_DECL_RE.finditer(text):
+        raw = next(
+            (match.group(name) for name in ("p1", "p2", "p3", "p4", "p5") if match.group(name)),
+            "",
+        )
+        raw = (raw or "").strip()
+        if not raw:
+            continue
+        absolute = _ABSOLUTE_MOUNT_RE.match(raw)
+        if absolute:
+            raw = absolute.group("path") or "/"
+        if not raw.startswith("/") or raw.startswith("//"):
+            continue
+        raw = raw.split("?", 1)[0].split("#", 1)[0]
+        previous = ""
+        while previous != raw:
+            previous = raw
+            raw = _ASSET_MOUNT_TAIL_RE.sub("", raw)
+        segments = [segment for segment in raw.split("/") if segment]
+        if not segments or len(segments) > 4:
+            continue
+        if any(segment.lower() in {"api", "js", "css", "static", "assets"} for segment in segments):
+            continue
+        path = "/" + "/".join(segments)
+        if path != "/":
+            mounts.add(path)
+    return mounts
+
+
+def is_i18n_source(url: str) -> bool:
+    """语言包/翻译资源文件不是业务路由或接口来源。"""
+    return bool(I18N_SOURCE_RE.search(urlsplit(url).path or ""))
+
+
+# ===== RG-COMPOSE-004：axios client base 与请求拦截器前缀 =====
+# 压缩后的业务代码常见两种"静态解析拿不到"的形态：
+#   1. var b="/app-base", c=c.a.create({baseURL:b,...})   —— baseURL 是变量、客户端是点号链
+#   2. u.url.indexOf("needle")>-1 ? u.url="/ns-a"+u.url
+#                                : u.url="/ns-b"+u.url   —— 拦截器按条件重写 URL
+# 两者都是**显式语法**，不是靠函数名或路径形态猜测，因此可以安全地作为证据。
+
+# 简单字符串绑定：`name = "literal"`（含 `var a=1,b="x",c=...` 多声明符写法）
+_STRING_BINDING_RE = re.compile(
+    r"(?<![\w$.])(?P<name>[A-Za-z_$][\w$]*)\s*=\s*(?P<quote>[\"'])(?P<value>[^\"'\r\n]{0,300})(?P=quote)"
+)
+# 拦截器里对自身 url 的前缀重写：`X.url = "/prefix" + X.url`
+_INTERCEPTOR_REWRITE_RE = re.compile(
+    r"(?<![\w$.])(?P<obj>[A-Za-z_$][\w$]*)\s*\.\s*url\s*=\s*"
+    r"(?P<quote>[\"'])(?P<prefix>/[^\"'\r\n]{0,120})(?P=quote)\s*\+\s*(?P=obj)\s*\.\s*url"
+)
+# 条件来源：`X.url.indexOf("login/") > -1`
+_INDEXOF_CONDITION_RE = re.compile(
+    r"\.\s*indexOf\s*\(\s*(?P<quote>[\"'])(?P<needle>[^\"'\r\n]{1,80})(?P=quote)\s*\)"
+)
+INTERCEPTOR_GROUP_GAP = 400
+INTERCEPTOR_CONDITION_LOOKBACK = 400
+INTERCEPTOR_OWNER_LOOKBACK = 2000
+# 挂载请求拦截器的客户端：`l.interceptors.request.use(...)`
+INTERCEPTOR_OWNER_RE = re.compile(
+    r"(?<![\w$.])(?P<owner>[A-Za-z_$][\w$]*)\s*\.\s*interceptors\b"
+)
+
+
+def resolve_string_binding(text: str, name: str, position: int = -1) -> str:
+    """解析 `name = "literal"` 的最近一次赋值（在 position 之前）。
+
+    只认字符串字面量；找不到返回空串。用于还原 `baseURL: s` 这类间接写法。
+    """
+    if not name:
+        return ""
+    value = ""
+    for match in _STRING_BINDING_RE.finditer(text):
+        if match.group("name") != name:
+            continue
+        if position >= 0 and match.start() >= position:
+            break
+        value = match.group("value")
+    return value
+
+
+def extract_interceptor_prefixes(text: str) -> list[tuple[str, str, str, int]]:
+    """提取 axios 拦截器对请求 URL 的前缀重写规则。
+
+    返回 `[(prefix, condition, owner, position)]`：
+      - `condition` 为空：无条件前缀；否则仅当请求路径含该子串时使用；
+      - `owner` 是挂载 `.interceptors` 的客户端变量名（`X.interceptors.request.use`），
+        用于把前缀绑定到**同一个 client 实例**，而不是同文件里的任意 baseURL。
+    """
+    matches = list(_INTERCEPTOR_REWRITE_RE.finditer(text))
+    if not matches:
+        return []
+    results: list[tuple[str, str, str, int]] = []
+    group: list[re.Match[str]] = []
+
+    def flush() -> None:
+        if not group:
+            return
+        window_start = max(0, group[0].start() - INTERCEPTOR_CONDITION_LOOKBACK)
+        window = text[window_start : group[0].start()]
+        condition = ""
+        for candidate in _INDEXOF_CONDITION_RE.finditer(window):
+            condition = candidate.group("needle")
+        owner_window = text[max(0, group[0].start() - INTERCEPTOR_OWNER_LOOKBACK) : group[0].start()]
+        owner = ""
+        for candidate in INTERCEPTOR_OWNER_RE.finditer(owner_window):
+            owner = candidate.group("owner")
+        for index, item in enumerate(group):
+            results.append(
+                (
+                    item.group("prefix"),
+                    condition if index == 0 else "",
+                    owner,
+                    item.start("prefix"),
+                )
+            )
+        group.clear()
+
+    for match in matches:
+        if group and match.start() - group[-1].end() > INTERCEPTOR_GROUP_GAP:
+            flush()
+        group.append(match)
+    flush()
+    return results
+

@@ -241,3 +241,93 @@ def fingerprint(headers: dict[str, str], text: str) -> list[str]:
         if re.search(pattern, text):
             results.add(name)
     return sorted(results)
+
+
+# ===== v1.3.1 / RG-FP-007：WAF / 防护设备指纹 =====
+# 目的：把"被 WAF 拦截"与"目标真的没内容"区分开（image.zsins.com 雷池案例）。
+# 只依据响应头 / Cookie / 拦截页正文特征，不做任何主动探测。
+WAF_SIGNATURES: dict[str, dict[str, tuple[str, ...]]] = {
+    "SafeLine(雷池)": {
+        "headers": ("sl-session", "x-safeline", "safeline"),
+        "cookies": ("sl_session",),
+        "body": ("safeline", "雷池"),
+    },
+    "Cloudflare": {
+        "headers": ("cf-ray", "cf-cache-status"),
+        "cookies": ("__cf_bm", "cf_clearance"),
+        "body": ("cloudflare", "attention required! | cloudflare"),
+    },
+    "阿里云盾": {
+        "headers": ("acw_tc",),
+        "cookies": ("acw_sc__v2", "acw_tc"),
+        "body": ("aliyun_waf", "errors.aliyun.com"),
+    },
+    "腾讯云WAF": {
+        "headers": ("x-waf-uuid",),
+        "cookies": (),
+        "body": ("waf.tencent.com", "腾讯云web应用防火墙"),
+    },
+    "ModSecurity": {
+        "headers": ("mod_security",),
+        "cookies": (),
+        "body": ("modsecurity", "mod_security"),
+    },
+    "Imperva/Incapsula": {
+        "headers": ("x-iinfo",),
+        "cookies": ("incap_ses", "visid_incap"),
+        "body": ("incapsula",),
+    },
+    "F5 BIG-IP": {
+        "headers": ("bigipserver",),
+        "cookies": ("bigipserver",),
+        "body": ("big-ip",),
+    },
+    "安全狗": {
+        "headers": (),
+        "cookies": ("safedog",),
+        "body": ("safedog", "安全狗"),
+    },
+    "360 WAF": {
+        "headers": (),
+        "cookies": ("360wzws",),
+        "body": ("360wzws",),
+    },
+    "AWS WAF": {
+        "headers": ("x-amzn-waf-action",),
+        "cookies": (),
+        "body": (),
+    },
+    "宝塔WAF": {
+        "headers": (),
+        "cookies": (),
+        "body": ("btwaf",),
+    },
+    "创宇盾": {
+        "headers": (),
+        "cookies": ("yunsuo_session",),
+        "body": ("yunsuo", "创宇盾"),
+    },
+    "长亭雷池(反向代理)": {
+        "headers": ("x-forwarded-by: safeline",),
+        "cookies": (),
+        "body": ("safe_line", "safeline-waf"),
+    },
+}
+
+
+def detect_waf(headers: dict[str, str], text: str) -> list[str]:
+    """识别响应中的 WAF / 防护设备指纹，返回排序后的设备名列表。"""
+    lowered_headers = {str(key).lower(): str(value).lower() for key, value in headers.items()}
+    cookie_text = " ".join(
+        value for key, value in lowered_headers.items() if key in {"cookie", "set-cookie"}
+    )
+    header_blob = " ".join(f"{key}: {value}" for key, value in lowered_headers.items())
+    body_blob = text[:200_000].lower()
+    hits: list[str] = []
+    for name, signature in WAF_SIGNATURES.items():
+        matched = any(token in header_blob for token in signature["headers"])
+        matched = matched or any(token in cookie_text for token in signature["cookies"])
+        matched = matched or any(token in body_blob for token in signature["body"])
+        if matched:
+            hits.append(name)
+    return sorted(set(hits))
