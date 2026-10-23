@@ -1,6 +1,6 @@
 """v1.3.2 缺陷修复回归测试。
 
-覆盖站点缺陷记录 `RotorGoddess-output-combined/10.28.0.23/TOOL-DEFECTS-10.28.0.23.md`
+覆盖站点缺陷记录 `TOOL-DEFECTS-<站点>.md`（见 STATUS.md 的 target-0 别名）
 里的 RG-BUG-001..005：
 所有断言都基于**通用语法形态**，不含任何目标站点的具体路径，
 保证修复在其它站点复测时同样成立。

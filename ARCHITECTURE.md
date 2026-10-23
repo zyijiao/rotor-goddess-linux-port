@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.3.1`
+当前版本：`1.3.8`（进行中）。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -236,6 +236,8 @@ wheel 内置：
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md) | 安装、用法、能力边界 |
-| [`STATUS.md`](STATUS.md) | 待办与状态总表（唯一入口） |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本流水与验证数据 |
-| [`archive/`](archive/) | 一次性历史材料（调研、评审线程、旧版说明） |
+| [`STATUS.md`](STATUS.md) | 待办与状态总表（**唯一**入口）、测试站点别名 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本流水、版本号/tag 规则、反复踩到的坑 |
+
+历史材料（调研、评审线程、旧版交接文档）不再单独保存，需要时从 `git log` 取回
+（例：`git show d4344d9:<path>`）。

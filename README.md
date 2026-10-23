@@ -3,7 +3,7 @@
 根据 Rotor Goddess 1.2.6 的配置格式、静态常量和逆向行为模型编写的 **Linux 兼容实现**。
 不是原始 Cython 源码的逐行反编译产物。
 
-当前版本：`1.3.1`
+当前版本：`1.3.8`（进行中，未发布；已发布版本与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)）
 
 ---
 
@@ -144,14 +144,17 @@ wheel 内置：
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构、模块职责、路径组合规则、设计禁令 |
 | [`STATUS.md`](STATUS.md) | 待办与状态总表（**唯一**待办入口） |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本流水、验证数据、版本号规则 |
-| [`archive/`](archive/) | 一次性历史材料（调研、评审线程、旧版问题记录） |
-| `RotorGoddess-output-combined/<站点>/` | **站点测试记录**（扫描报告、漏洞报告、缺陷反馈、复现脚本），不随仓库发版 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本流水（每条 ≤6 行）、验证数据、版本号/tag 规则、反复踩到的坑 |
+| `RotorGoddess-output-combined111/<站点>/` | **站点测试记录**（扫描报告、漏洞报告、缺陷反馈、复现脚本），不随仓库发版 |
+
+只有这四份活文档。历史材料（调研、评审线程、旧版交接文档）已不再单独保存——
+它们要么已并入 `CHANGELOG.md`，要么在 `git log` 里（`git show <commit>:<file>` 可取回）。
+新增材料请先问「能不能压成 CHANGELOG 里的一行」，压不进去才考虑新文件。
 
 ## 开发
 
 ```bash
-pytest                    # 365 个用例（v1.3.8，364 passed + 1 skipped）
+pytest                    # v1.3.8：364 passed, 1 skipped（共 365 个用例）
 rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
