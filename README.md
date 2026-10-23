@@ -182,8 +182,9 @@ git add -A && git commit -m "..."
 git tag -a v1.3.9 -m "..."
 git push origin master --tags
 
-# 5. 发布（wheel 作为 Release 附件）
-gh release create v1.3.9 dist139/*.whl --title "rotor-goddess: v1.3.9" --notes-file /tmp/rel.md
+# 5. 发布（wheel 作为 Release 附件）—— 这一步不能省！
+#    只 push tag 的话，Releases 页面不会变，显示的最新版还是上一版（v1.3.9 踩过）
+gh release create v1.3.9 dist139/*.whl --title "rotor-goddess: v1.3.9" --notes-file /tmp/rel.md --latest
 
 # 6. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
 git rm -r dist138
