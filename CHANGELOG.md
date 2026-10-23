@@ -23,6 +23,56 @@
 
 ---
 
+## [1.3.8] — 2026-10-23（进行中）
+
+### RG-BUG-022：外域主机证据表被打杂链接淹掉
+
+**发现方式**：评估 RG-TODO-001（跨主机 baseURL 映射）时，先检查现有
+`external_evidence` 的数据质量，结果发现 49 条里 15 条是结构性噪声：
+
+```
+http://www.w3.org/1998/Math/MathML          ← XML 命名空间
+http://fb.me/use-check-prop-types           ← prop-types 的库文档链接
+https://reactjs.org/docs/error-decoder.html ← React 报错页
+https://m1.openfpcdn.io/fingerprintjs/v${g}/npm-monitoring`,`!0),e.send()}…  ← JS 代码漏进 URL
+http://a/ 、http://a/c d?a=1&c=3 、https://a@b/   ← 正则误匹配
+```
+
+**为什么是缺陷**：这张表叫「外域/内网主机证据」，用途是让人看出"除了主站还有哪些
+主机参与这套系统"。混进 w3.org 和 React 文档链后，真正有价值的
+`usercenter-server.*` 和 28 个微前端子应用入口被淹在 34% 的噪声里。
+
+**修复**：新增 `extractors.is_informative_external_host()`，只剔**结构性不可能**
+是目标 API 主机的东西，不做主观判断：
+
+| 规则 | 依据 |
+|---|---|
+| 主机名无点且不是 localhost | 正则残留（`a`、`x`） |
+| URL 含空白 | 正则跨词匹配（`/c d?a=1`） |
+| URL 含 `` ` `` `{}` `()` `<>` `,` `;` `\` `'` `"` | 模板字符串/代码片段漏进 URL |
+| 主机属于规范域（w3.org / xmlsoap.org / oasis-open.org / ietf.org / schema.org…） | XML 命名空间，不可能是 API 主机 |
+| 主机属于库文档域（reactjs.org / momentjs.com / fb.me / single-spa.js.org / npmjs.com…） | 库的文档链接 |
+
+内网 IP、`localhost`、真实业务域一律保留。这些域名是**通用库知识**而非站点信息，
+放进常量不违反"不硬编码站点"的约束。
+
+**实测**（target-4）：`external_evidence` **49 → 30**，剔掉的 19 条全部可举证为噪声；
+剩下 28 条微前端子应用入口 + `usercenter-server.*` + Office 预览服务。
+接口数与壳页保留数不变（8 / 60），说明只是清表，没动发现逻辑。
+
+**364 用例：363 passed, 1 skipped。**
+
+### 下一版待办（用户指示：以下均**待进行、考虑中**，不排期）
+
+| 编号 | 事项 | 决定 |
+|---|---|---|
+| RG-TODO-001a | 微前端入口扇出（28 个子应用入口当扫描种子） | 待考虑 —— 收益大但改动大，且需内网位 |
+| RG-TODO-001b | 路径 → 主机 映射模型 | 不做 —— 数据里无 key→host 关联，只能靠猜 |
+| RG-TODO-002 | vendor 误报（53 条发现里约 50 条是库代码噪声） | 待考虑 —— 用户点名，优先候选 |
+| RG-TODO-003 | target-2 根路径 404 待二次确认 | 待考虑 —— 下轮复测顺带确认 |
+
+---
+
 ## [1.3.7] — 2026-10-23
 
 > 本版本只修复 1 条缺陷，但性质特殊：**它是 v1.3.6 自己引入的回归**。

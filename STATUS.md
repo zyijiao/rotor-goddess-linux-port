@@ -18,19 +18,33 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 
 ---
 
+## 二 A02、v1.3.8（进行中）
+
+| 缺陷 | 现象 | 修复 | 状态 |
+|---|---|---|---|---|
+| **RG-BUG-022** | `external_evidence`（外域/内网主机证据）49 条里 **19 条是结构性噪声**：XML 命名空间（`www.w3.org/1998/Math/MathML`）、库文档链（`reactjs.org/docs/error-decoder.html`、`fb.me/use-check-prop-types`、`momentjs.com/guides/`）、JS 代码碎片漏进 URL（`…/v${g}/npm-monitoring`,`!0),e.send()…`）、正则误匹配（`http://a/`、`http://a/c d?a=1`、`https://a@b/`）。真主机（`usercenter-server.*` + 28 个微前端子应用入口）被埋在 39% 噪声里 | 新增 `extractors.is_informative_external_host()`：无点主机（非 localhost）、含空白、含 `` ` `` `{}` `()` `<>` `,` `;` `'` `"`、规范域（w3.org/xmlsoap.org/oasis-open.org/ietf.org/schema.org…）、库文档域（reactjs.org/momentjs.com/fb.me/single-spa.js.org/npmjs.com…）一律剔除；内网 IP / localhost / 真实业务域保留。这些是**通用库知识**不是站点信息，放常量不违反"不硬编码站点" | ✅ |
+
+**实测**（target-4）：`external_evidence` **49 → 30**，19 条剔除项全部可举证；接口数 8、壳页保留 60 **均未变**，证明只清表未动发现逻辑。
+
+**364 用例：363 passed, 1 skipped。**
+
+**发现方式**：评估 RG-TODO-001 的收益时先查数据质量 —— 结论是**原方案无效但挖出了这个前置缺陷**（详见下方 TODO 表）。
+
+---
+
 ## 二 A01、v1.3.7（修复 v1.3.6 自己引入的回归）
 
 > 来源：**v1.3.6 发布后的三站回归复测**（target-2 / target-1 / target-4）。
 > 这是本工具第一次出现"修缺陷的动作本身制造缺陷"，教训记在 CHANGELOG 正文里。
 
 | 缺陷 | 现象 | 修复 | 状态 |
-|---|---|---|---|
+|---|---|---|---|---|
 | **RG-BUG-021** | 壳页剔除会销毁真实接口：target-4（SPA）接口数 97 → 8，丢的全是 `/auth/login`、`/dictionary/listByCodes`、`/api/v1/policy` 这类真接口 | 剔除改为**分离**：`Scanner._split_catch_all_endpoints()` 返回 `(kept, dropped)`，壳页路径移入 `report.endpoints_catch_all`，不计入接口数但**一条不丢**；HTML 报告新增「壳页路径 N」卡片与章节；测试断言 `kept + catch_all == 原清单` | ✅ |
 
 **三站对账（业务接口零丢失）**：
 
 | 站点 | 基线 | 现在 | 差额去向 |
-|---|---|---|---|
+|---|---|---|---|---|
 | target-4 | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（→ `external_evidence`）+ 1 条 `app.ts` 源码 |
 | target-1 | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
 | target-5 | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
@@ -46,7 +60,7 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 > 来源：`target-5.example`（Vue CLI + SPA catch-all + 7.2MB vendor bundle）
 
 | 缺陷 | 现象 | 修复 | 状态 |
-|---|---|---|---|
+|---|---|---|---|---|
 | **RG-BUG-017** | 1101 个接口里 529 个 `.vue` + 66 个 `.ts` —— sourcemap 的 `sourcesContent` 被当 JS 扫，源码相对路径被解析成接口 | `NOISE_EXT` 补源码后缀；**消除 `NOISE_EXT`/`NOISE_PREFIX` 的三处重复定义**（收敛到 `extractors.py`）；`PATH_RE` 分支改用统一常量 | ✅ |
 | **RG-BUG-018** | 探针已判 116 个候选为 `matches not-found baseline`，但 `report.endpoints` 一个没少（提取清单未回写探针结论），报告"接口数"与"壳页/有效数"自相矛盾 | 剔除有探针实证的兜底页；401/403/405/未探测一律保留。⚠️ 删除语义在 v1.3.7 被 RG-BUG-021 改为分离 | ✅ |
 | **RG-COMPOSE-005** | 报告里是 `/sys/user/querySysUser`，真实地址是 `/api/sys/user/querySysUser` —— 点开只得 SPA 首页 | 新增 `extract_env_base_urls()` 识别 DefinePlugin 内联的 env 配置；`detect_env_api_prefix()` 做嵌套前缀收敛；`should_apply_env_prefix()` 守卫；流水线**最后一步**改写 | ✅ |
@@ -56,13 +70,14 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 **实测**：target-5.example **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
 **349/349 全部带 `/api` 前缀**（覆盖率 100%），抽样 14 条复核 0 条 SPA 假路径。
 
-**下一轮待修复（v1.3.8 候选）**：
+**下一轮待修复（用户指示：除 RG-BUG-022 外均**待进行、考虑中**，不排期）**：
 
-| 编号 | 问题 | 现状 | 影响 |
-|---|---|---|---|
-| **RG-TODO-001** | **跨主机 baseURL 映射**：多主机 SPA 的接口归属 | target-4 那 60 条壳页路径的真实宿主主机只能列在 `external_evidence` 里，**没有把「路径 → 主机」对应起来** | 报告里能看到路径、也能看到主机，但两者是两张互不相干的表，人工得自己拼。要真正解决需按 `VUE_APP_*_BASE_URL` / `axios.create` 的 host 分组，把每条路径挂到具体主机下。改动面比前面几版都大 |
-| **RG-TODO-002** | vendor 误报 | 53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`、`upload_surface: /upload`） | 发现列表信噪比低，人工筛选成本高 |
-| **RG-TODO-003** | target-2 根路径 404 复测 | `target-2.example:8088` 复测时根路径返回 404，1 页 0 接口 | 判断为站点侧变化（服务端确实回 404），但未二次确认，待下轮复测时顺带确认 |
+| 编号 | 问题 | 现状 | 影响 | 决定 |
+|---|---|---|---|---|
+| **RG-TODO-001a** | **微前端入口扇出**（建议做） | target-4 的 bundle 里有一张**扁平列表**：7 个子应用 × 4 套环境 = 28 个入口（`*-claim/common/endo/policy/product/quote/renew-ui.hs.*`），另有 `single-spa.js.org/error` 印证是 single-spa 微前端架构。目前只当"证据"列着，**没有任何一个被当作扫描种子** | 每个子应用是独立前端、有独立的 API 调用。扇出（depth+1、同组织、有界、按预算）才真正增加发现。**前提**：这些主机解析到 10.x 内网，只有内网/代理位才有价值 | **待考虑**（收益大但改动大） |
+| **RG-TODO-001b** | 路径 → 主机 映射模型（**不建议做**） | 已核实：bundle 里 28 个入口是扁平列表，**没有 key→host 的关联数据**，这个映射关系在数据里根本不存在 | 硬做只能是启发式猜测（"猜路径属于哪个子应用"），收益不确定且会制造新误报 —— 属于"先射箭再画靶"。等真有带 host 分组的配置结构时再做 | **不做**（数据不支持） |
+| **RG-TODO-002** | vendor 误报 | 53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`、`upload_surface: /upload`） | 发现列表信噪比低，人工筛选成本高 | **待考虑**（用户 2026-10-23 点名，优先候选） |
+| **RG-TODO-003** | target-2 根路径 404 复测 | `target-2.example:8088` 复测时根路径返回 404，1 页 0 接口 | 判断为站点侧变化（服务端确实回 404），但未二次确认，待下轮复测时顺带确认 | **待考虑**（下轮复测时顺带确认） |
 
 ---
 
@@ -113,7 +128,7 @@ target-2 99→97（丢的是等价形式）。真接口零丢失。**311 用例�
 这轮最严重的不是漏报，是**过度过滤**：工具把 59 条真实接口当垃圾页扔了。
 
 | 编号 | 缺陷 | 修复位置 | 验证 |
-|---|---|---|---|
+|---|---|---|---|---|
 | RG-BUG-014 | 认证墙被当成壳页丢弃（59 条真接口被剔除，含 `GetPasswordServlet`） | `scanner.py` `_probe_candidate` uniform 判定 + `_looks_like_auth_page()`；`models.py` `auth_walled`；`reporting.py` 新增「需认证」列 | 认出的接口 **9 → 39**，30 条单列为需认证；壳页 59 → 29；3 条单测 |
 | RG-BUG-010 | 非 UTF-8 站点 JS 全乱码（`请填写新密码` → `ÇëÌîÐ´ÐÂÃÜÂë`） | `scanner.py` `_decode_body()` + `_text_quality()` | GBK/Big5/Shift_JIS/UTF-8 8 形态单测全过 |
 | RG-BUG-011 | UI 文案被当高熵密钥（`PLEASE_FILL_NEW_PASSWORD`） | `threats.py` `_secret_assignment_is_real()` | 5 条误报形态 + 4 条真密钥单测 |
@@ -137,7 +152,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 属于「不适用」，既不是通过也不是失败。但这轮把另一种技术栈的缺陷全暴露了。
 
 | 编号 | 缺陷 | 修复位置 | 验证 |
-|---|---|---|---|
+|---|---|---|---|---|
 | RG-BUG-006 | jQuery 站点一条接口都验不了：`type:` 不被当 method；`$.ajax` 的 url 常是表达式；**`\b(?:\$|jQuery)` 的 `\b` 在 `$` 前不存在，所有 `$.xxx` 规则一直是死的** | `discovery.py` 4 条 `FRAGMENT_RULES`（`type` 别名 / url 表达式 / 去 `\b`） | 6 条单测；靶站 POST 已验证 **0 → 1** |
 | RG-BUG-007 | 任意 JS 字符串被补 `/` 当路径，184/300 条候选是垃圾（`(string|element)`、`+ result.value });`、`Object`…），真实 API 被挤出预算 | `discovery.py` `normalize_fragment()` + 新增 `PATH_UNSAFE_RE` | 15 条拒绝 + 8 条保留单测；靶站路径证据 1038 → 439 |
 | RG-BUG-008 | 跟随重定向到不可达端口时丢掉 3xx 证据（14 条真实目录作废，白烧 102 次重试） | `scanner.py` `_request_get()` 尾部 + 新增 `_request_no_follow()` + `redirect_unreachable` 计数 | 2 条单测；靶站 `redirect_unreachable=14`、重试 102 → 46 |
@@ -158,7 +173,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 全部修复都基于**可复用的语法形态**，未硬编码任何站点路径。
 
 | 编号 | 缺陷 | 修复位置 | 验证 |
-|---|---|---|---|
+|---|---|---|---|---|
 | RG-BUG-001 | webpack chunk 解析返回 0（压缩器把 `.u` 提升成裸命名函数） | `extractors.py`：`WEBPACK_BARE_FUNCTION_RE` + `_matching_brace()` + `_webpack_expression_candidates()` | 靶站 11/11（原 0/11）；5 形态单测 |
 | RG-BUG-002 | client base 取不到（点号链 `c.a.create` / 变量 `baseURL:s`） | `discovery.py` `CLIENT_BASE_RE` + `extractors.py` `resolve_string_binding()` | 3 形态单测 |
 | RG-BUG-003 | 拦截器前缀完全未解析 | `extractors.py` `extract_interceptor_prefixes()` + `discovery.py` `_applicable_interceptor_prefixes()` | 靶站还原 `/api/external`（cond `login/`）与 `/api/internal`，归属 client `l` |
@@ -174,7 +189,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 ## 三、v1.3.1 本轮完成（11 条待办 + 3 条审计项）
 
 | 编号 | 项 | 实现要点 | 验收 |
-|---|---|---|---|
+|---|---|---|---|---|
 | RG-COMPOSE-001 | 应用挂载上下文前缀 | `extract_mount_declarations()` 读 publicPath / `__webpack_require__.p` / router base / `createWebHistory`；`app_mount` 证据 → `declared_mount_endpoint`（同 bundle 组合）；`contextual_endpoint` 保留为受控备选 | 根候选与挂载候选同时存在；4 种已知形态由 `test_v131_features` 覆盖 |
 | RG-EXTRACT-002 | 封装函数调用的 API | `extract_wrapper_definitions/calls`：只看函数体是否把形参当 URL，不按函数名猜方法；`Api.user + "/list"` → `extract_object_member_paths` | 靶站 `/gateway/wrapped/*`、`/user/list` 由漏报变命中 |
 | RG-COMPOSE-003 | 跨域 baseURL 关联 | `external_api_links()` 输出「异域 base + 同 bundle endpoint」证据串，进报告 `external_api_links`，**不请求异域** | 单测覆盖 weixin/dataViewApi 形态 |

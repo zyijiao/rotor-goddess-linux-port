@@ -345,3 +345,57 @@ def test_mockish_api_paths_survive(url: str) -> None:
     from rotor_goddess.scanner import Scanner
 
     assert not Scanner._is_noise_endpoint(url)
+
+
+# ===== RG-BUG-022：外域证据里的结构性噪声 =====
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://www.w3.org/1998/Math/MathML",
+        "http://www.w3.org/2000/svg",
+        "http://fb.me/use-check-prop-types",
+        "http://momentjs.com/guides/",
+        "https://reactjs.org/docs/error-decoder.html?invariant=",
+        "http://a/",
+        "http://a/c d?a=1&c=3",
+        "https://a@b/",
+        "http://x",
+    ],
+)
+def test_junk_and_doc_hosts_are_not_external_evidence(url: str) -> None:
+    from rotor_goddess.extractors import is_informative_external_host
+
+    assert is_informative_external_host(url) is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.187.7.59/",
+        "http://10.30.64.180/app/",
+        "http://usercenter-server.test.example.net/",
+        "http://localhost:8080/api",
+        "https://api.example.com/v1/user",
+        "http://192.168.43.16:8000/",
+    ],
+)
+def test_real_hosts_survive_external_evidence_filter(url: str) -> None:
+    """内网 IP、单段 localhost、真实业务域一律保留 —— 只剔结构性噪声。"""
+    from rotor_goddess.extractors import is_informative_external_host
+
+    assert is_informative_external_host(url) is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://m1.openfpcdn.io/fingerprintjs/v${g}/npm-monitoring`" + "!0),e.send()",
+        "https://single-spa.js.org/error/?code=",
+        "https://npms.io/search?q=ponyfill.",
+        "https://fingerprint.com/github/?utm_source=oss",
+    ],
+)
+def test_code_fragment_and_tracker_urls_are_not_evidence(url: str) -> None:
+    from rotor_goddess.extractors import is_informative_external_host
+
+    assert is_informative_external_host(url) is False

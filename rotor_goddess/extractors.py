@@ -88,6 +88,57 @@ NON_API_ROOT_SEGMENTS = frozenset(
 
 
 NOISE_PREFIX = ("/static/", "/dist/", "/assets/", "/public/", "/build/")
+
+# post11 / RG-BUG-022：`external_evidence`（外域/内网主机证据）里的**结构性噪声**。
+# 这些出现在 JS 里但绝不可能是目标系统的 API 主机：
+#   1. XML 命名空间 / 规范链接（`http://www.w3.org/1998/Math/MathML`）
+#   2. 库文档链接（prop-types 的 `fb.me/use-check-prop-types`、`momentjs.com/guides/`、
+#      React 报错页 `reactjs.org/docs/error-decoder.html`）
+# 它们是**通用库知识**，与具体站点无关，所以放在常量里不违反"不硬编码站点"的约束。
+SPEC_HOST_SUFFIXES = frozenset({
+    "w3.org", "w3c.org", "xmlsoap.org", "xml.org", "oasis-open.org",
+    "ietf.org", "rfc-editor.org", "unicode.org", "whatwg.org",
+    "schema.org", "json-schema.org", "ecma-international.org",
+})
+DOC_HOST_SUFFIXES = frozenset({
+    "reactjs.org", "react.dev", "momentjs.com", "momentjs.cn",
+    "fb.me", "nodejs.org", "npmjs.com", "mozilla.org",
+    "stackoverflow.com", "github.com", "githubusercontent.com",
+    "jsdelivr.net", "unpkg.com", "cdnjs.com",
+    "single-spa.js.org", "npms.io", "fingerprint.com", "openfpcdn.io",
+})
+
+
+def is_informative_external_host(url: str) -> bool:
+    """判断一条外域证据是否值得列进"主机证据"表。
+
+    只剔除**结构性噪声**，不做主观判断：
+      - 主机名没有点（`a`、`x`）→ 正则误匹配
+      - URL 里含空白/控制字符（`http://a/c d?a=1`）→ 正则误匹配
+      - 主机是 XML 命名空间/规范域、库文档域 → 不可能是目标的 API 主机
+    IP、单段 `localhost`、真实业务域一律保留。
+    """
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    # 模板字符串/代码片段漏进 URL 的典型形态：
+    # `https://m1.openfpcdn.io/fingerprintjs/v${g}/npm-monitoring`,`!0),e.send()}catch(e)…`
+    if any(ch in url for ch in '`{}()<>,;\'"'):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if "." not in host:
+        # 单段主机只放行 localhost；`a`、`x` 这类是正则残留
+        return host in {"localhost", "localhost.localdomain"}
+    for suffix in SPEC_HOST_SUFFIXES | DOC_HOST_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return False
+    return True
+
 PARAMETER_RE = re.compile(r"[?&]([A-Za-z_][A-Za-z0-9_.\[\]-]{0,100})=")
 
 

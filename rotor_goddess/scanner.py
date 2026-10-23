@@ -44,6 +44,7 @@ from .extractors import (
     extract_from_script,
     extract_javascript_references,
     extract_source_map_sources,
+    is_informative_external_host,
     is_javascript,
     normalize_url, is_vendor_source,
 )
@@ -2173,6 +2174,9 @@ class Scanner:
                 if any(host.endswith(suffix) for suffix in self._forbidden_suffixes):
                     continue
                 normalized = normalize_url(candidate, page.final_url or page.url)
+                # RG-BUG-022：规范链接/库文档/正则残留不是"主机证据"，会把真主机淹掉
+                if normalized and not is_informative_external_host(normalized):
+                    continue
                 if normalized and normalized not in external_seen:
                     external_seen.add(normalized)
                     report.external_evidence.append(normalized)
