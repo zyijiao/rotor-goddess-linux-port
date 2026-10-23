@@ -2216,10 +2216,24 @@ class Scanner:
             if key not in seen:
                 seen.add(key)
                 unique_findings.append(finding)
-        report.findings = unique_findings
+        report.findings, report.findings_low_signal = self._split_findings(unique_findings)
         report.entry_status = self._entry_status(report)
         report.finished_utc = utc_now()
         return report
+
+    @staticmethod
+    def _split_findings(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
+        """RG-TODO-002：把「证据形态不足」的发现分离出去，**不删除**。
+
+        与 `_split_catch_all_endpoints` 同一套思路（RG-BUG-021 的教训：过滤写成删除
+        会销毁证据）。分离后主列表只留能举证的发现，低信号进 `findings_low_signal`
+        并带 `signal_reason`，人工仍可复查。
+
+        不变式：`kept + low_signal == 传入清单` —— 由测试固化，防止以后又变成丢弃。
+        """
+        kept = [item for item in findings if item.signal != "weak"]
+        low_signal = [item for item in findings if item.signal == "weak"]
+        return kept, low_signal
 
     def _entry_status(self, report: ScanReport) -> str:
         """post11: 区分 blocked_entry / no_evidence / scan_completed_with_findings。
@@ -2253,7 +2267,11 @@ class Scanner:
                 return "blocked_entry"
             return "no_evidence"
         has_evidence = bool(
-            report.endpoints or report.javascript_urls or report.runtime_routes or report.runtime_evidence
+            report.endpoints
+            or report.javascript_urls
+            or report.runtime_routes
+            or report.runtime_evidence
+            or report.findings_low_signal  # RG-TODO-002：弱证据也是证据，不能报"无证据"
         )
         if not has_evidence and not report.findings:
             return "no_evidence"

@@ -113,6 +113,10 @@ class Finding:
     url: str
     evidence: str
     detail: str
+    # RG-TODO-002：证据形态判定。`strong` = 证据本身可举证；`weak` = 形态不足
+    # （压缩代码碎片、库保留字、裸路径），不进主发现列表但**不销毁**。
+    signal: str = "strong"
+    signal_reason: str = ""
 
 
 @dataclass(slots=True)
@@ -158,6 +162,10 @@ class ScanReport:
     runtime_evidence: list[PathEvidence] = field(default_factory=list)
     discovery_candidates: list[DiscoveryCandidate] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
+    # RG-TODO-002：形态不足的发现（库代码噪声）。**分离不是删除** —— 与 RG-BUG-021 的
+    # endpoints_catch_all 同一个道理：证据可以降级展示，不能凭空消失。
+    # 不变式：findings + findings_low_signal == 去重后的全量发现。
+    findings_low_signal: list[Finding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     external_evidence: list[str] = field(default_factory=list)  # post11: JS 中发现的外域/内网主机证据（不自动扫描）
     external_api_links: list[str] = field(default_factory=list)  # v1.3.1: 异域 baseURL + endpoint 关联证据

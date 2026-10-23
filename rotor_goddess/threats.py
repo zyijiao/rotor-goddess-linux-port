@@ -136,6 +136,9 @@ def _private_key_findings(url: str, text: str) -> list[Finding]:
         return findings
     marker = PRIVATE_KEY_MARKER_RE.search(text)
     if marker:
+        # v1.3.9（RG-TODO-002）：只有 marker、没有可解析密钥体 —— 证据形态不足。
+        # 加密库（JSEncrypt 等）的代码里必然出现这行字面量，它不是资产。
+        # 仍保留为 low_signal，不删除（与 endpoints_catch_all 同一处理原则）。
         return [
             Finding(
                 "private_key_marker",
@@ -143,6 +146,8 @@ def _private_key_findings(url: str, text: str) -> list[Finding]:
                 url,
                 marker.group(0),
                 "发现私钥格式标记，但未验证为连续可解析的私钥材料",
+                signal="weak",
+                signal_reason="只有 PEM 标记、无可解析密钥体（多为加密库里的字面量）",
             )
         ]
     return findings
@@ -201,10 +206,11 @@ def _source_aware_severity(url: str, rule: Rule, text: str) -> str | None:
     lowered = path
     # RG-BUG-013：接口侧早就有 vendor 过滤，findings 侧一直没有 → 两套口径不一致。
     # 框架本体里的 <input type="file"> / 登录表单是随代码附带的，不是业务资产。
-    if rule.kind in VENDOR_DROP_KINDS and (
-        VENDOR_HINT_RE.search(lowered) or VENDOR_PATH_HINT_RE.search(lowered)
-    ):
-        return None
+    # v1.3.9（RG-TODO-002）：① 判据改用 `_is_vendor_source()` —— 原来只比两条正则，
+    #   `chunk-vendors.abc.js` 这种命名两边都不匹配，于是 ExtJS 的 file input 一直被报 medium；
+    #   ② 处理从「整条丢弃」改为「降为 info + 标低信号」，遵守 RG-BUG-021 的教训。
+    if rule.kind in VENDOR_DROP_KINDS and _is_vendor_source(url):
+        return "info"
     if rule.kind == "secret_assignment":
         # Monaco 编辑器 token/theme 定义（100% 误报类）
         if MONACO_KNOWN.search(text) and MONACO_VALUE_RE.search(text):
@@ -298,6 +304,84 @@ def _is_object_property_context(text: str, match_start: int) -> bool:
     return i >= 0 and text[i] in "{[,:"
 
 
+# ===== RG-TODO-002（v1.3.9）：发现侧信噪比 —— 分离 + 标注，不是删除 =====
+# 靶站实测：53 条发现里约 50 条是库代码噪声 ——
+#   `KEY = 'findIndex'`（lodash 的变量名）        → 取值是标识符，不是密钥材料
+#   `key: "+C;if("`（压缩代码碎片）                → 取值含 JS 语法
+#   `token:"comment"` / `"variable-2"`（Prism）    → 取值是语法高亮器的 token 类型
+#   `apiKey:"no-api-key"`                          → 取值是占位符
+#   `Password:"/auth/forge-password"`              → 取值是路径，不是口令
+#   `upload_surface: /upload`（el-upload 默认值）   → 只有裸路径，没有表单/接口结构
+# 判据全部是**形态**（取值能不能当密钥用），不是站点词表，符合 ARCHITECTURE §2 原则 3。
+# 处理沿用 RG-BUG-021 的结论：形态不足的移到 report.findings_low_signal 并写明原因，
+# 主列表干净、证据不丢、人工仍可复查。
+LIBRARY_VOCAB = frozenset(
+    {
+        # 语法高亮器 / 分词器（Prism、CodeMirror、highlight.js）的 token 类型
+        "comment", "string", "keyword", "number", "variable", "variable-2", "variable-3",
+        "regexp", "operator", "delimiter", "identifier", "constant", "boolean", "function",
+        "atom", "builtin", "tag", "attribute", "property", "punctuation", "meta", "def",
+        "class", "namespace", "type", "literal", "text", "html", "css", "json", "xml",
+        "true", "false", "null", "undefined", "object", "array", "symbol",
+        # 占位符
+        "no-api-key", "no-token", "placeholder", "example", "dummy", "sample",
+    }
+)
+# 取值里出现这些字符说明抓到的不是"值"，而是压缩后的代码碎片
+_JS_SYNTAX_IN_VALUE = re.compile(r"[;(){}<>`\\]|=>|\bif\b|\breturn\b")
+_IDENTIFIER_VALUE_RE = re.compile(r"[A-Za-z_$][\w$]*")
+_PATH_LIKE_VALUE_RE = re.compile(r"^(?:/|//|https?://|\.{1,2}/)")
+_ASSIGNED_VALUE_RE = re.compile(
+    r"[:=]\s*(?:CryptoJS\.enc\.Utf8\.parse\()?[\"'](?P<value>[^\"']*)[\"']"
+)
+_SURFACE_KINDS = frozenset({"upload_surface", "login_surface"})
+_EXCEPTION_CLASS_RE = re.compile(r"[A-Za-z_$]*[Ee]xception", re.IGNORECASE)
+
+
+def _assigned_value(evidence: str) -> str:
+    match = _ASSIGNED_VALUE_RE.search(evidence)
+    return match.group("value") if match else ""
+
+
+def weak_signal_reason(kind: str, url: str, evidence: str) -> str:
+    """返回「这条发现为什么只算低信号证据」；空字符串表示信号充分。
+
+    只判**证据形态**，不判站点内容：值像不像密钥、路径有没有表单结构、
+    是不是库里的类名。每条理由都要能对着报告里的 `evidence` 逐字复述。
+    """
+    if kind in ("hardcoded_crypto_key", "secret_assignment"):
+        value = _assigned_value(evidence)
+        if not value:
+            return "取值为空，无法举证"
+        if _JS_SYNTAX_IN_VALUE.search(value):
+            return "取值含 JS 语法（压缩代码碎片，不是密钥材料）"
+        if value.strip().lower() in LIBRARY_VOCAB:
+            return f"取值 `{value}` 是语法高亮器/模板的保留字，不是密钥"
+        if _PATH_LIKE_VALUE_RE.match(value.strip()):
+            return "取值是路径/URL，不是密钥（多为字段名映射）"
+        if _IDENTIFIER_VALUE_RE.fullmatch(value) and not any(ch.isdigit() for ch in value):
+            return f"取值 `{value}` 是纯字母标识符（变量名/单词），不是密钥材料"
+        if len(value) < 8:
+            return "取值短于 8 字符，不构成密钥材料"
+        return ""
+    if kind in _SURFACE_KINDS:
+        text = evidence.strip()
+        if _is_vendor_source(url):
+            return "来自第三方 bundle（vendor），形态型证据不构成业务入口"
+        # 真实上传入口的证据是 `<input type="file"`；只剩一个 `/upload` 时
+        # 无法区分「目标的上传路由」与「组件库的默认 action」（el-upload 默认 /upload）
+        if text.startswith("/") and not re.search(r"[<>\"'=]", text):
+            return "只有裸路径，没有表单/接口结构证据（多为组件库默认值）"
+        return ""
+    if kind == "sql_error":
+        if _is_vendor_source(url):
+            return "vendor 库代码里的错误特征串，不是目标后端报错"
+        if _EXCEPTION_CLASS_RE.fullmatch(evidence.strip()):
+            return "证据只是异常类名（`SQLEXCEPTION`），没有真实数据库报错内容"
+        return ""
+    return ""
+
+
 def match_threats(url: str, text: str) -> list[Finding]:
     findings = _private_key_findings(url, text)
     for rule in RULES:
@@ -319,7 +403,20 @@ def match_threats(url: str, text: str) -> list[Finding]:
             if severity is None:
                 # RG-BUG-013：vendor bundle 的形态型 finding，整条不报
                 continue
-            findings.append(Finding(rule.kind, severity, url, evidence, rule.detail))
+            reason = weak_signal_reason(rule.kind, url, evidence)
+            findings.append(
+                Finding(
+                    rule.kind,
+                    # 证据形态不足时 severity 本身不可信（`KEY='findIndex'` 报 high 毫无意义），
+                    # 统一降为 info；原始级别不影响判定，级别来自 rule 定义。
+                    "info" if reason else severity,
+                    url,
+                    evidence,
+                    rule.detail,
+                    signal="weak" if reason else "strong",
+                    signal_reason=reason,
+                )
+            )
             if len(findings) >= 100:
                 return findings
     for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):

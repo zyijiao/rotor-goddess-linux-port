@@ -135,10 +135,19 @@ def test_real_internal_ip_still_reported(js: str, ip: str) -> None:
 
 
 def test_vendor_bundle_file_input_not_reported() -> None:
-    """ExtJS 本体里必然有 <input type="file">，不是业务上传入口。"""
+    """ExtJS 本体里必然有 <input type="file">，不是业务上传入口。
+
+    v1.3.9（RG-TODO-002）语义升级：从「整条丢弃」改为「降 info + 标低信号」。
+    断言随之改为「不得进入主发现列表」，而不再要求它消失 —— 删除会让人
+    分不清「判错了」和「漏了」（RG-BUG-021 的教训）。
+    """
     html = '<input data-ref="fileInputEl" class="{childElCls} {inputCls}" type="file">'
     findings = match_threats("http://x.test/ext/ext6/ext-all.js", html)
-    assert not [f for f in findings if f.kind == "upload_surface"], findings
+    hits = [f for f in findings if f.kind == "upload_surface"]
+    assert hits, "vendor 的 file input 不应被整条删除"
+    assert all(f.signal == "weak" for f in hits), hits
+    assert all(f.severity == "info" for f in hits), hits
+    assert not [f for f in findings if f.kind == "upload_surface" and f.signal == "strong"]
 
 
 def test_first_party_upload_still_reported() -> None:

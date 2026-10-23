@@ -3,7 +3,7 @@
 根据 Rotor Goddess 1.2.6 的配置格式、静态常量和逆向行为模型编写的 **Linux 兼容实现**。
 不是原始 Cython 源码的逐行反编译产物。
 
-当前版本：`1.3.8`（进行中，未发布；已发布版本与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)）
+当前版本：`1.3.9`（已发布版本与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)）
 
 ---
 
@@ -154,7 +154,7 @@ wheel 内置：
 ## 开发
 
 ```bash
-pytest                    # v1.3.8：364 passed, 1 skipped（共 365 个用例）
+pytest                    # v1.3.9：393 passed, 1 skipped（共 394 个用例）
 rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
@@ -168,30 +168,52 @@ rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 
 ```bash
 # 1. 改版本号（两处）
-#    pyproject.toml       version = "1.3.2"
-#    rotor_goddess/__init__.py   __version__ = "1.3.2"
+#    pyproject.toml       version = "1.3.9"
+#    rotor_goddess/__init__.py   __version__ = "1.3.9"
 
-# 2. 更新 CHANGELOG.md，状态变化同步 STATUS.md
+# 2. 更新 CHANGELOG.md（一条 ≤6 行），状态变化同步 STATUS.md
 
-# 3. 测试 + 构建（先清 build/，原因见下）
+# 3. 测试 + 构建（构建只走脚本，别手敲 pip wheel —— 原因见下）
 pytest
-rm -rf build/
-pip wheel . -w distN --no-deps
+RG_PYTHON=/home/kali/venv/bin/python bash build-wheel.sh    # 产出 dist139/*.whl
 
 # 4. 提交 + 打 tag
 git add -A && git commit -m "..."
-git tag -a v1.3.4 -m "..."
+git tag -a v1.3.9 -m "..."
 git push origin master --tags
 
 # 5. 发布（wheel 作为 Release 附件）
-gh release create v1.3.4 distN/*.whl --title "rotor-goddess: v1.3.4" --notes-file /tmp/rel.md
+gh release create v1.3.9 dist139/*.whl --title "rotor-goddess: v1.3.9" --notes-file /tmp/rel.md
 
 # 6. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
-git rm -r distN-1
+git rm -r dist138
 ```
 
 > **仓库只保留当前版本的构建产物。** 历史 wheel 一律看 GitHub Releases，
 > 不要在仓库里堆积 `dist10/ dist11/ dist12/ …`。
+
+### wheel 文件名为什么长，以及怎么才能短
+
+wheel 文件名由 PEP 427 规定为五段，**一段都不能少**，少一段 pip 直接
+`is not a valid wheel filename`：
+
+```
+rotor_goddess_linux - 1.3.9 - py3 - none - linux_x86_64 .whl
+└── 发行名 ──────┘   └版本┘   └python┘└abi┘└── 平台 ──┘
+```
+
+能省的是**平台段**。setuptools 会按包内的 `bin/wxapkg`（Go 编译的 ELF）自动打
+`manylinux_2_17_x86_64`，于是名字长到 65 字符；`build-wheel.sh` 用
+`python -m wheel tags --platform-tag linux_x86_64` 改成等价短标签，**51 字符**。
+`linux_x86_64` 是 pip 认可的标准标签（本地/离线安装无碍），代价是没有
+manylinux 的"跨发行版可移植"承诺——本工具只在 Kali/x86_64 上用，够。
+
+再想短只有两条路，都有代价，别悄悄改：
+
+| 做法 | 长度 | 代价 |
+|---|---|---|
+| 平台段写 `any` | 45 | 等于宣称纯 Python，但 wheel 里带着 x86_64 的 ELF，换架构 `--wx` 直接崩 —— 属于说谎 |
+| 改短发行名（如 `rotorgoddess`） | 47 | `pip install` 的名字会变，历史文档与 Release 附件都得跟着改 |
 
 ### 构建产物的处理
 

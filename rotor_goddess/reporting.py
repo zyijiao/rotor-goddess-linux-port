@@ -152,6 +152,32 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         if report.endpoints_catch_all
         else ""
     )
+    # RG-TODO-002：低信号发现（库代码噪声）。与壳页路径同理 —— 不进主列表，但必须留痕，
+    # 否则「判错了」和「漏了」在报告里长得一模一样。
+    low_signal_rows = "\n".join(
+        "<tr>"
+        f"<td>{html.escape(item.severity)}</td>"
+        f"<td>{html.escape(item.kind)}</td>"
+        f"<td><a href='{html.escape(item.url, quote=True)}'>{html.escape(item.url)}</a></td>"
+        f"<td><code>{html.escape(item.evidence)}</code></td>"
+        f"<td>{html.escape(item.signal_reason)}</td>"
+        "</tr>"
+        for item in report.findings_low_signal
+    )
+    low_signal_section = (
+        "<h2>低信号发现（RG-TODO-002，不计入发现数但保留证据）</h2>"
+        "<p>这些匹配的<b>证据形态不足</b>：取值是压缩代码碎片 / 库保留字 / 裸路径，"
+        "绝大多数来自第三方 bundle 而非业务代码。已从主发现列表分离，不删除，供人工复核。</p>"
+        "<table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>判为低信号的原因</th></tr></thead>"
+        f"<tbody>{low_signal_rows}</tbody></table>"
+        if report.findings_low_signal
+        else ""
+    )
+    low_signal_card = (
+        f"<div class='card'>低信号 {len(report.findings_low_signal)}</div>"
+        if report.findings_low_signal
+        else ""
+    )
     document = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Rotor Goddess Linux Report</title>
 <style>
@@ -165,10 +191,11 @@ code{{white-space:pre-wrap;word-break:break-all}} .summary{{display:flex;gap:1re
 <p>目标：<code>{html.escape(report.target)}</code>{f" ｜ 工具版本：<code>{html.escape(report.tool_version)}</code>" if report.tool_version else ""} ｜ 开始：{html.escape(report.started_utc)}{f" ｜ 结束：{html.escape(report.finished_utc)}" if report.finished_utc else ""}</p>
 {status_card}
 {waf_card}
-<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div>{catch_all_card}<div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
+<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div>{low_signal_card}{catch_all_card}<div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
 {catch_all_section}<h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
 <h2>异域 baseURL 关联证据（RG-COMPOSE-003，仅串联不扫描）</h2><table><thead><tr><th>关联</th></tr></thead><tbody>{external_api_rows}</tbody></table>
 <h2>威胁匹配</h2><table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>说明</th></tr></thead><tbody>{findings}</tbody></table>
+{low_signal_section}
 <h2>路径发现候选</h2><p><small>「不确定」列标 YES 表示该候选的 404 不能证明接口不存在（路径/方法未获运行时确认，RG-BUG-005）。<br>
 「需认证」列标 YES 表示该路径**存在**，但未认证时返回登录页（与「不存在的路径返 404」相对照得出，RG-BUG-014）——这类是需要凭据的真接口，不是壳页噪声。</small></p><table><thead><tr><th>分数</th><th>类型</th><th>方法</th><th>已探测</th><th>有效</th><th>状态</th><th>尝试</th><th>不确定</th><th>需认证</th><th>URL</th><th>组成</th><th>理由</th><th>基线</th><th>重定向</th><th>备注</th></tr></thead><tbody>{candidates}</tbody></table>
 <h2>页面</h2><table><thead><tr><th>状态</th><th>URL</th><th>长度</th><th>尝试</th><th>标题</th><th>观测方式</th><th>指纹</th><th>WAF</th><th>错误</th></tr></thead><tbody>{pages}</tbody></table>

@@ -29,27 +29,39 @@
 | 1.3.4 / 1.3.5 | ❌ **代码里从未出现** | ❌ | 两版的改动与 1.3.6 一起提交（`0b1a57f`，`soap.py` 即此提交新增） |
 | 1.3.6 | ✅ | ✅ `47308ca` | |
 | 1.3.7 | ✅ | ✅ `5d26e3b` | |
-| 1.3.8 | ✅ 进行中 | ❌ | 未发布 |
+| 1.3.8 | ✅ | ❌ | 外域证据降噪，未单独发版（内容并入 1.3.9） |
+| 1.3.9 | ✅ | ✅ | 发现侧信噪比 + wheel 短名 |
 
 > 教训：CHANGELOG 里写了版本号，代码里却没这个版本号 —— 这样的版本永远打不了 tag，
 > 后来的人也无法从 `git log` 定位「这一版到底改了哪些文件」。**版本号必须与 `__init__.py` 同步落地。**
 
 ---
 
-## [未发布] 1.3.8 — 2026-10-23
+## [1.3.9] — 2026-10-23
 
-### RG-BUG-022 外域主机证据表被打杂链接淹掉
+### RG-TODO-002 发现侧信噪比：53 条发现里 44 条是库代码噪声
 
-- **现象**：`external_evidence` 49 条里 19 条是结构性噪声 —— XML 命名空间（`www.w3.org/1998/Math/MathML`）、
-  库文档链（`reactjs.org/docs/error-decoder.html`、`momentjs.com/guides/`、`fb.me/use-check-prop-types`）、
-  模板字符串漏进 URL（`…/v${g}/npm-monitoring`,`!0),e.send()…`）、正则误匹配（`http://a/`）。
-  真正的 `usercenter-server.*` 与 28 个微前端入口被埋在 39% 噪声里。
-- **修法**：新增 `extractors.is_informative_external_host()`，只剔「结构性不可能」的：无点主机（非 localhost）、
-  含空白、含 `` ` `` `{}` `()` `<>` `,` `;` `'` `"`、规范域（w3.org / xmlsoap.org / oasis-open.org / ietf.org / schema.org）、
-  库文档域（reactjs.org / momentjs.com / fb.me / single-spa.js.org / npmjs.com）。内网 IP、localhost、业务域保留。
-  这些是**通用库知识**而非站点信息，放常量不违反「不硬编码站点」。
-- **验证**（target-4）：`external_evidence` 49 → 30，19 条剔除项全部可举证；接口数 8、壳页保留 60 均未变
-  （证明只清表、没动发现逻辑）。**364 passed, 1 skipped。**
+- **现象**（target-5）：53 条里 —— `upload_surface: /upload` ×20（el-upload 默认 action）、
+  `secret_assignment` ×10（Prism 的 token 类型 `"comment"` / `"variable-2"`）、
+  `hardcoded_crypto_key` ×4（`KEY='findIndex'`、压缩碎片 `key:"+C;if("`）、
+  `sql_error` ×2（库里的异常类名）、`private_key_marker` ×3（JSEncrypt 字面量）。
+  真正的 4 条内网 IP 与 5 条 source map 埋在噪声里。
+- **判据**（`threats.weak_signal_reason()`，只看证据形态、不看站点）：取值是纯字母标识符 / 语法高亮器保留字 /
+  路径 / 含 JS 语法 / 短于 8 字符 → 弱；上传登录类只剩裸路径（无表单结构）或来自 vendor → 弱；
+  `sql_error` 只有异常类名 → 弱。弱信号一律降 `info`（证据不可举证时 severity 本身不可信）。
+- **处理**：**分离不删除**（RG-BUG-021 的教训）—— 进 `report.findings_low_signal` 并带 `signal_reason`，
+  HTML 新增「低信号发现」章节与计数卡，断言 `kept + low_signal == 全量`。
+  顺带修掉 vendor 判据漏洞：`chunk-vendors.abc.js` 用旧的 `VENDOR_HINT_RE` 判不出来，
+  ExtJS 的 `<input type="file">` 一直被报 medium。
+- **验证**：真实站点重扫 → 主列表 **53 → 9**、低信号 44、总数守恒；保留的 9 条 = 5 source map +
+  4 内网 IP `10.28.0.14`。接口 347 / 壳页 97 不变（只动发现侧）。**393 passed, 1 skipped。**
+
+### 构建：wheel 文件名从 65 字符改到 51
+
+`setuptools` 会按包内 `bin/wxapkg`（ELF）自动打 `manylinux_2_17_x86_64`。新增 `build-wheel.sh`：
+构建后用 `wheel tags --platform-tag linux_x86_64` 改写成等价短标签 →
+`rotor_goddess_linux-1.3.9-py3-none-linux_x86_64.whl`。PEP 427 的五段名一段都不能少
+（实测 `rotor_goddess_linux_x86_64.whl` 被 pip 判为 `not a valid wheel filename`），取舍见 README。
 
 > 下一版做什么见 [`STATUS.md`](STATUS.md) 第一节。
 
@@ -59,6 +71,7 @@
 
 | 版本 | 日期 | 改了什么 | 关键验证 |
 |---|---|---|---|
+| **1.3.8** | 10-23 | 外域主机证据表降噪：`extractors.is_informative_external_host()` 只剔「结构性不可能」的主机（无点/含空白或模板符号/规范域 w3.org 等/库文档域 reactjs.org 等），内网 IP 与业务域保留 | target-4 `external_evidence` 49 → 30，接口 8、壳页 60 均未变 |
 | **1.3.7** | 10-23 | 修**自己引入的回归**：v1.3.6 的壳页「删除」把真接口一起删了 → 改为「分离 + 标注」，壳页路径移入 `report.endpoints_catch_all`；测试断言 `kept + catch_all == 原清单` | target-4 97 → 8 接口 + 60 壳页保留；三站业务接口零丢失 |
 | **1.3.6**<br>（含未单独发版的 1.3.4 / 1.3.5） | 10-23 | 三版合并提交：①认证墙被当壳页丢弃 ②非 UTF-8 站点 JS 乱码 ③UI 文案当高熵密钥 ④中间件盲区+敏感路径饿死 ⑤SOAP/WSDL 整片没探过 ⑥sourcemap 源码路径当接口 ⑦探针结论不回写接口清单 ⑧构建期 env 基址未回填 ⑨i18n 语言码当接口 ⑩mock 路由当接口 ⑪压缩 JS 假接口 ⑫内网 IP 正则越界 ⑬三元冒号当对象属性 | target-2 接口 9→39、SOAP 9 服务/约 100 方法；target-5 1101→**349**，349/349 带 `/api` 前缀 |
 | **1.3.3** | 10-21 | jQuery 链路整条是死的（`type:` 不认作 method、`\b(?:\$\|jQuery)` 的 `\b` 让所有 `$.xxx` 规则从未生效）、任意 JS 字符串被补 `/` 当路径挤占预算、坏跳转丢 3xx 证据、后抓页面不补探 | POST 已验证 0 → 1（`200/36B`，与手工 curl 逐字节一致）；请求 382→326、重试 102→46 |

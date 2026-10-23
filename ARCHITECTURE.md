@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.3.8`（进行中）。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：`1.3.9`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
