@@ -64,7 +64,19 @@ RULES = (
     Rule(
         "internal_ip",
         "medium",
-        re.compile(r"(?<!\d)(?:(?:10|127)\.\d{1,3}\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(?!\d)"),
+        # RG-BUG-012：不再把 127. 写进正则——回环地址出现在 JSDoc 示例、
+        # 本地调试配置里极其常见（`@param domain 如 http://127.0.0.1:8080`），
+        # 它不是"内网信息泄露"。链路本地 169.254. 同理。
+        # RG-BUG-014：`\d{1,3}` 允许 0-999，把 `10.26.424.298` 这种非法串也当内网 IP。
+        # 两个靶站都实测到过（压缩 JS 里的版本号/编码串恰好凑成这个形状）。
+        # 这里改用合法的八位组（0-255），并保留 RG-BUG-012 的 127./169.254. 排除。
+        re.compile(
+            r"(?<![\d.])(?:"
+            r"10\.{o}\.{o}\.{o}"
+            r"|192\.168\.{o}\.{o}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.{o}\.{o}"
+            r")(?!\d)(?!\.\d)".format(o=r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)")
+        ),
         "泄露内网 IP 地址",
     ),
 )
@@ -154,15 +166,45 @@ LAYUI_CONSTANT_RE = re.compile(r"\bLAY_[A-Z_]+(?:_INIT)?\b")
 # source map 内容（.map 文件或 sourcesContent）中的字符串不是独立 finding
 SOURCE_MAP_HINT_RE = re.compile(r"(?i)sourceMappingURL\s*=|\.js\.map\b|sourcesContent")
 VENDOR_HINT_RE = re.compile(
-    r"(?i)(?:jquery|jquery-2\.1\.1|bootstrap|layui|vue(?:\.min)?|react|angular|underscore|lodash|moment)"
-    r"(?:\.min)?\.js$"
+    r"(?i)(?:jquery|bootstrap|layui|vue(?:\.min)?|react|angular|underscore|lodash|moment"
+    # RG-BUG-013：ExtJS/Sencha 这类老牌框架的 bundle 名不一定含 vendor/lib，
+    # 之前 ext-all.js 里的 <input type="file"> 被当成业务上传入口报了 medium。
+    r"|ext(?:-all|-modern|-classic|-debug|-base)?|sencha|dojo|prototype|mootools"
+    r"|swfobject|plupload|webuploader|select2|datatables|codemirror|monaco"
+    r"|ckeditor|ueditor|kindeditor|tinymce|echarts|highcharts|ztree|pdf(?:\.min)?"
+    r"|video(?:\.min)?|font-?awesome|md5|crypto-?js|base64|xregexp)"
+    r"(?:[.\-_][\w.\-]*)?\.js$"
 )
+# 路径特征：即使文件名不典型，落在这些目录下也算第三方
+VENDOR_PATH_HINT_RE = re.compile(r"(?i)/(?:vendor|vendors|lib|libs|3rdparty|thirdparty|plugins?|ext|ext6|extjs|bower_components)/")
 
 
-def _source_aware_severity(url: str, rule: Rule, text: str) -> str:
-    """根据来源（vendor / monaco / source map / first-party）调整 finding 严重度。"""
+# 框架 bundle 里必然出现、且完全没有情报价值的形态。
+# 注意：internal_ip / private_key 这类"实证型"不在其中——vendor 里出现真密钥仍是事故。
+VENDOR_DROP_KINDS = frozenset({"upload_surface", "login_surface"})
+
+
+def _is_vendor_source(url: str) -> bool:
+    path = (urlsplit(url).path or "").lower()
+    if VENDOR_HINT_RE.search(path) or VENDOR_PATH_HINT_RE.search(path):
+        return True
+    # webpack 产物名千奇百怪（chunk-vendors.abc123.js），按子串兜底
+    return "vendor" in path or "chunk-vendor" in path or "/lib/" in path
+
+
+def _source_aware_severity(url: str, rule: Rule, text: str) -> str | None:
+    """根据来源（vendor / monaco / source map / first-party）调整 finding 严重度。
+
+    返回 ``None`` 表示这条 finding 应当**整条丢弃**（不只是降级）。
+    """
     path = (urlsplit(url).path or "").lower()
     lowered = path
+    # RG-BUG-013：接口侧早就有 vendor 过滤，findings 侧一直没有 → 两套口径不一致。
+    # 框架本体里的 <input type="file"> / 登录表单是随代码附带的，不是业务资产。
+    if rule.kind in VENDOR_DROP_KINDS and (
+        VENDOR_HINT_RE.search(lowered) or VENDOR_PATH_HINT_RE.search(lowered)
+    ):
+        return None
     if rule.kind == "secret_assignment":
         # Monaco 编辑器 token/theme 定义（100% 误报类）
         if MONACO_KNOWN.search(text) and MONACO_VALUE_RE.search(text):
@@ -170,22 +212,78 @@ def _source_aware_severity(url: str, rule: Rule, text: str) -> str:
         if CSS_PROPERTY_ASSIGN_RE.search(text):
             return "info"
         # 已知第三方库文件中的赋值降级（防 jsencrypt/select2 类误报）
-        if VENDOR_HINT_RE.search(lowered) or "/vendor/" in lowered or "/lib/" in lowered:
+        if _is_vendor_source(url):
             return "medium"
     if rule.kind == "hardcoded_crypto_key":
-        if "/vendor/" in lowered or "/lib/" in lowered or "/static/" in lowered:
+        if _is_vendor_source(url) or "/static/" in lowered:
             return "medium"
     if rule.kind == "sql_error":
         # vendor/第三方库中的 SQL 错误特征字符串（chunk-vendors 等）降为 info
-        if "vendor" in lowered or "/lib/" in lowered or VENDOR_HINT_RE.search(lowered):
+        if _is_vendor_source(url):
             return "info"
     if rule.kind == "source_map" and SOURCE_MAP_HINT_RE.search(text):
         return "info"
     if rule.kind == "internal_ip":
         # 第三方库/示例代码中的内网 IP 降为 info；业务代码保持 medium
-        if VENDOR_HINT_RE.search(lowered) or "/vendor/" in lowered or "/lib/" in lowered:
+        if _is_vendor_source(url):
             return "info"
     return rule.severity
+
+
+# UI/校验文案的标识符特征。真实密钥变量名不会这么叫。
+SECRET_UI_IDENT_RE = re.compile(
+    r"(?i)(?:MUST|NULL|FILL|PLEASE|TIP|MSG|MESSAGE|ERROR|WRONG|CONFIRM|PLACEHOLDER"
+    r"|LABEL|HINT|TITLE|CAPTION|REQUIRED|EMPTY|INVALID|FORMAT|NOTE|WARN|SUCCESS|FAIL)"
+)
+
+
+def _secret_assignment_is_real(text: str, match: re.Match[str]) -> bool:
+    """RG-BUG-011：判断 `xxx_password="..."` 到底是密钥还是 UI 文案。
+
+    靶站实测的两个误报根因：
+      1. `PLEASE_FILL_NEW_PASSWORD="请填写新密码"` —— 正则从 `PASSWORD` 起匹配，
+         把 UI 文案变量名截成 `PASSWORD`，标识符语义全丢了；
+      2. 若页面按 latin-1 误码（RG-BUG-010），值变成 `ÇëÌîÐ´ÐÂÃÜÂë`，
+         看起来"高熵像密钥"，于是被报成 high。
+    修法：向左补全完整标识符 + 按右值形态判断（密钥是 ASCII 无空白的紧凑串）。
+    """
+    segment = match.group(0)
+    sep = re.search(r"[:=]", segment)
+    if sep is None:
+        return False
+    # 向左吃掉标识符字符，还原完整左值名（匹配点是 keyword，不是语句开头）
+    start = match.start()
+    index = start
+    while index > 0 and (text[index - 1].isalnum() or text[index - 1] in "_$"):
+        index -= 1
+    identifier = text[index : start + sep.start()]
+    if not identifier:
+        return False
+    if SECRET_UI_IDENT_RE.search(identifier):
+        return False
+    value = segment[sep.end() :].strip().strip("\"'")
+    if len(value) < 6:
+        return False
+    # 真实密钥/口令是紧凑 ASCII；文案含空格、中文、全角标点
+    if not value.isascii():
+        return False
+    if any(char.isspace() for char in value):
+        return False
+    return True
+
+
+def _is_member_access_identifier(text: str, match_start: int) -> bool:
+    """RG-BUG-015：`key|iv|secret|salt` 前面是 `.` → 它是成员访问（`obj.key`），
+    紧跟的 `:` 只能是三元/switch 的冒号，不是对象字面量的属性分隔符。
+
+    靶站实测：压缩后的 `"keys"===t?r.key:"values"===t?r.value:...` 被
+    hardcoded_crypto_key 报成 high，证据是 `key:"values"` —— 而 `values` 是
+    迭代器的值，跟加密毫无关系。
+    """
+    i = match_start - 1
+    while i >= 0 and text[i] in " \t\r\n":
+        i -= 1
+    return i >= 0 and text[i] == "."
 
 
 def _is_object_property_context(text: str, match_start: int) -> bool:
@@ -207,10 +305,20 @@ def match_threats(url: str, text: str) -> list[Finding]:
             # hardcoded_crypto_key 降噪：对象字面量属性位置（key:"xxx"）排除，
             # 除非匹配文本内含 CryptoJS.enc.Utf8.parse(...)（真实加解密用法）
             if rule.kind == "hardcoded_crypto_key":
-                if _is_object_property_context(text, match.start()) and "CryptoJS.enc.Utf8.parse(" not in match.group(0):
-                    continue
+                if "CryptoJS.enc.Utf8.parse(" not in match.group(0):
+                    if _is_object_property_context(text, match.start()):
+                        continue
+                    # 冒号 + 成员访问前缀 = 三元表达式，不是对象属性（RG-BUG-015）
+                    sep = re.search(r"[:=]", match.group(0))
+                    if sep is not None and sep.group(0) == ":" and _is_member_access_identifier(text, match.start()):
+                        continue
+            if rule.kind == "secret_assignment" and not _secret_assignment_is_real(text, match):
+                continue
             evidence = match.group(0)[:240]
             severity = _source_aware_severity(url, rule, text)
+            if severity is None:
+                # RG-BUG-013：vendor bundle 的形态型 finding，整条不报
+                continue
             findings.append(Finding(rule.kind, severity, url, evidence, rule.detail))
             if len(findings) >= 100:
                 return findings
@@ -244,7 +352,7 @@ def fingerprint(headers: dict[str, str], text: str) -> list[str]:
 
 
 # ===== v1.3.1 / RG-FP-007：WAF / 防护设备指纹 =====
-# 目的：把"被 WAF 拦截"与"目标真的没内容"区分开（image.zsins.com 雷池案例）。
+# 目的：把"被 WAF 拦截"与"目标真的没内容"区分开（某图片站点 Raythunder/雷池 案例）。
 # 只依据响应头 / Cookie / 拦截页正文特征，不做任何主动探测。
 WAF_SIGNATURES: dict[str, dict[str, tuple[str, ...]]] = {
     "SafeLine(雷池)": {

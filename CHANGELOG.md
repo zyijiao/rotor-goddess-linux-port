@@ -23,6 +23,358 @@
 
 ---
 
+## [1.3.6] — 2026-10-22
+
+> 本版本累计修复 8 条缺陷，来自**四个验证站点**：
+> 宏景（多页 jQuery）、seepln（Vue2）、hs.zsins（UmiJS）、**audit.zsins（Vue CLI + SPA catch-all）**。
+> 前三条见 RG-BUG-016/014/015，RG-BUG-017/018 与 RG-COMPOSE-005 来自第五个站点的极端场景。
+
+### RG-BUG-017：sourcemap 源码路径被当成接口（.vue/.ts 占 54%）
+
+**站点**：audit.zsins.com（Vue CLI，215 个 chunk）
+
+**现象**：工具报 1101 个接口，其中 **529 个 `.vue`、66 个 `.ts`**：
+
+```
+https://audit.zsins.com/js/App.vue
+https://audit.zsins.com/js/account/center/page/Article.vue
+https://audit.zsins.com/js/src/api/geo.ts
+```
+
+**根因**：`.map` 文件的 `sourcesContent` 会被当作 JS 源码再扫一遍，里面的
+`./App.vue`、`src/api/geo.ts` 是**源码文件相对路径**，被解析成绝对 URL 后进入接口清单。
+
+**更深的问题**：`NOISE_EXT` 在 `extractors.py` / `discovery.py` / `scanner.py` **各复制了一份**，
+`NOISE_PREFIX` 复制了两份。第一次只改前两处，接口数从 1101 只降到 1098 ——
+因为最终清单用的是 `scanner.py` 里那份**没被改到**的副本。
+
+**修复**：
+1. `NOISE_EXT` 补源码后缀：`.vue .ts .tsx .jsx .mjs .cjs .scss .sass .less .styl .coffee`
+2. **消除重复定义**：`NOISE_EXT` / `NOISE_PREFIX` 统一收敛到 `extractors.py`，
+   `discovery.py` / `scanner.py` 改为 import，禁止再复制
+3. `PATH_RE` 分支原本只挡图片/字体（自己写死了一个小元组），与其它分支不一致，
+   改为统一使用 `NOISE_EXT`
+
+**效果**：1101 → 503（`scanner.py` 生效后），595 条源码路径归零；
+`PATH_RE` 统一后进一步降到 397，**源码/静态资源残留 0 条**。
+
+### RG-BUG-018：探针判为兜底页，路径却仍算作接口
+
+**现象**：探针阶段明明把 116 个候选判成 `matches not-found baseline`（SPA catch-all），
+但报告的「接口 1101」一个没少。
+
+**根因**：`report.endpoints` 保存的是**提取清单**，探针的拒绝结论只在
+`discovery_candidates` 里，**没有回写到 endpoint 清单**。于是"壳页=0、有效=1"的同时，
+接口数依然是 1101 —— 两个数字互相矛盾，使用者只会觉得接口数不可信。
+
+**修复**：新增 `Scanner._drop_catch_all_endpoints()`，在最终排序后剔除**有探针实证**的兜底页：
+- `uniform` 为真，或
+- rejected 且 `error == "matches not-found baseline"`
+
+**保留**：未探测路径、401/403（认证墙）、405（方法不允许）—— 它们是真接口，不能误删。
+
+**效果**：503 → **407**（audit.zsins.com 实测，累计 1101 → 407，降幅 63%）。
+
+### RG-COMPOSE-005：未回填构建期 env API 基址，接口路径全部差一个路径段
+
+**现象**：报告里是 `/sys/user/querySysUser`，真实地址是 `/api/sys/user/querySysUser`。
+使用者照着报告点开，拿到的是 SPA 首页（nginx catch-all 返回 index.html），
+**看着像"接口不存在"，其实是路径少了一段**。这类偏差比数量虚高更致命 ——
+数量虚高只是噪声，路径错误会让人直接放弃一个真实存在的未授权接口。
+
+**根因**：Vue CLI 的 `process.env.VUE_APP_API_BASE_URL` 由 webpack DefinePlugin 在**构建期**
+内联成字面量，产物里剩下的是普通对象属性：
+
+```js
+Object({NODE_ENV:"production",
+        VUE_APP_API_BASE_URL:"https://audit.zsins.com//api",
+        VUE_APP_CAS_BASE_URL:"https://audit.zsins.com//api/cas", ...})
+```
+
+而工具的 `CLIENT_BASE_RE` 只认 `axios.create({baseURL:...})` 这一种写法，完全匹配不到。
+
+**修复**：
+1. 新增 `extract_env_base_urls()`：按**通用命名约定**（`*_BASE_URL` / `*_API_URL` /
+   `*_BASE_PATH` / `*_CONTEXT_PATH` …）从大写常量键里取基址，不针对任何站点硬编码
+2. 绝对 URL 要求与来源脚本**同源**，跨域基址（如文件服务器 `http://10.28.0.14`）跳过
+3. 新增 `detect_env_api_prefix()`：**嵌套前缀收敛** —— `/api`、`/api/cas`、`/api/onlinePreview`
+   同时存在时，后两者是前者下的专用通道，只保留最短的 `/api`。
+   不做这层收敛，"基址唯一"永远不成立，回填永远不生效（第一版就栽在这里）
+4. 新增 `should_apply_env_prefix()` 守卫，逐条挡掉不是接口的路径
+5. `Scanner._apply_env_base()` 在**流水线最后一步**改写并去重
+
+**三个必须记住的坑**（都实测翻车过）：
+- **不能整份清单套前缀**：`Accept: application/XML/HTML` 会被提取成 `/XML/HTML`，
+  UA 串提出 `/Chrome/66`，套完变成 `/api/XML/HTML` —— 满屏不存在的"接口"
+- **不能提前到发现阶段改写**：探针是拿未加前缀的路径判兜底页的，路径一变就全部失配，
+  RG-BUG-018 的剔除集体失效，接口数从 397 反弹到 623
+- **不能让 env 基址参与同 bundle 组合**：它是全局构建常量，混进 `client_bases` 会把
+  vendor 包里的路径乱拼，候选池被组合项占满，已探测从 120 掉到 30
+
+**效果**：audit.zsins.com **397 条接口中 357 条（90%）回填为真实地址**，
+抽样 16 条复核：**0 条 SPA 假路径**，14 条 401（后端路由存在）、2 条 200 真实 JSON。
+`/api/sys/user/querySysUser`、`/api/sys/user/checkOnlyUser`、`/api/sys/getEncryptedString`
+三个未授权接口现在都能直接从报告里点开。报告中新增 **「API 基址 /api」** 卡片。
+
+**遗留**（下一轮）：剩余 40 条无前缀项全是 `/js/ar-sa`…`/js/en-nz` 这类 **i18n 语言码**
+（date-fns locale 列表），以及模板自带的 `/mock/api/*`、vendor 误报约 50 条。
+
+
+### RG-BUG-019：站点根一级静态目录被当成接口（i18n 语言码）
+
+**现象**：接口清单里有 40 条 `https://audit.zsins.com/js/ar-sa`、`/js/de-at`、`/js/en-SG`……
+
+**根因**：这些是 date-fns 的 locale 模块名，被提取器当成业务路径。`NOISE_PREFIX` 只挡了
+`/static/`、`/dist/`、`/assets/`、`/public/`、`/build/`，**没有挡站点根的一级目录 `/js/`**。
+
+**修复**：新增 `STATIC_ROOT_SEGMENTS`（收敛在 `extractors.py`，避免重犯 RG-BUG-017 的
+"三份副本"错误），`Scanner._is_noise_endpoint()` 只比较路径**第一段** ——
+`/js/ar-sa` 被剔除，而 `/api/sys/upload/img` 里的 `img` 不会误杀。
+
+**效果**：397 → **362**（−35），语言码残留 0 条，三个未授权接口仍在。
+
+**注意**：只比第一段是这个改动的关键。若改成"任意段命中即剔除"，
+`/api/sys/upload/img`、`/sys/media/list` 这类合法路径会被一起杀掉。
+
+### RG-BUG-020：开发期 mock 路由与站点根被当成接口
+
+**现象**：清单里 15 条 `/mock/api/*`、`/mock/vxe/*`（模板自带的 mock 数据），
+外加 `https://mce_host/`（tinymce 的内部标识 `mce_host` 被解析成了主机）。
+
+**根因**：
+- `/mock/` 是 webpack devServer / MSW 的约定目录，**构建产物里只是模板残留，线上没有这些路由**，
+  但 `NON_API_ROOT_SEGMENTS` 之前只收了静态资源目录，漏了它
+- `mce_host` 拼出来的 URL 路径是 `/`，而过滤链里**没人检查"路径为空"**这件最基本的事
+
+**修复**：`NON_API_ROOT_SEGMENTS` 纳入 `mock`/`mocks`/`__mocks__`；
+`Scanner._is_noise_endpoint()` 增加根路径判定（`path == "/"` 不是接口）——
+这一条同时把 `/mce_host/` 和站点根 `/` 一起挡掉了。
+
+**效果**：362 → **349**，`/mock` 与 `mce_host` 残留均为 **0**，
+且这是第一次达到 **349/349 全部带 `/api` 前缀**（覆盖率 100%）。
+抽样 14 条复核：0 条 SPA 假路径。
+
+> 三条缺陷全部来自**第四个验证站点（UmiJS 压缩单文件靶站）**。
+> 在宏景、seepln 上一条都看不出来 —— 又一个"只在一个目标上调通"的例子。
+
+### RG-BUG-016：压缩 JS 产出整片假接口（172 条里 153 条是垃圾）
+
+真实数据：`hs.zsins.com` 的 `umi.js`（1.3MB，无 sourcemap）扫描后报 **172 个接口**，
+其中 153 个是假的：
+
+```
+/3.6px/2px    /MM/DD/YYYY   /prefetch/preload      ← CSS 数值 / 日期格式 / rel 词
+/0q/z  /4O/9  /GqU  /b8u  /xke  /EDT/  /W1b        ← 模块名碎片
+/cq/+  /i6+/                                        ← 拼接残渣
+```
+
+**三个独立的漏点叠在一起**：
+
+| 漏点 | 说明 |
+|---|---|
+| `extract_wrapper_calls` | webpack 压缩后 require 函数被重命名成 `n`，恰好命中"薄封装"特征（形参当 URL 用）→ `n("4/ic")` `n("GqU")` 整个模块加载表被当成接口调用 |
+| `PATH_RE` 循环 | 只校验长度 ≥2、非图片后缀、无正则特殊字符，任何引号内以 `/` 开头的串都收 |
+| `ROOT_REL_RE` | 只要求"引号内带斜杠且字母数字开头"，压缩产物里几乎每条都满足 |
+
+**修法（通用，无站点特征）**：新增 `_looks_like_path_shape()` 统一形态判定 ——
+
+* 剔除 `;jsessionid=xxx`（servlet 会话参数）后再判
+* 禁止路径外字符（`+` `=` 等拼接残渣）
+* 整段都是 CSS 数值 / 日期格式 / HTML rel 词 → 丢
+* 首段以数字开头 → 丢（`0q/z` `4O/9` `5zm` `500`）
+* 至少要有一段像目录名：字母开头、≥3 字符、仅含字母数字与 `_-.`
+
+三处调用点全部接入（`PATH_RE` 循环、`extract_wrapper_calls`、`extract_root_relative`），
+其中薄封装调用额外要求"带前导斜杠，或至少两段且有一段是正常目录名"。
+
+**关键约束：不能按"含大写就丢"这种粗暴规则判。** 第一版就是这么写的，直接
+把 seepln 的 15 个真实模块根全杀了：
+
+```
+/Seepln-User/  /SeeplnFoundation/  /Glp/  /Starbucks/  /jobClient/  /DynamicForm/
+```
+
+改成"整段全是噪声特征才丢"后，这些全部保住。
+
+**验证**：
+
+| 站点 | 修前 | 修后 | 真接口丢失 |
+|---|---|---|---|
+| hs（UmiJS 压缩包） | 172 接口 / 5 发现 | **97 / 3** | 0 |
+| seepln | 99 / 17 | 97 / 17 | 0（丢的 2 条是站点根 `/` 与静态目录 `/js`） |
+| 宏景 | 99 / 36 | 97 / 36 | 0（丢的是等价形式，如 `org_tree.do` 与 `org_tree.do?flag=`） |
+
+**已知残余**：单段 3 字符的模块碎片（`/byt` `/kpp` `/Oqs`）与真实模块根（`/Glp` `/ufh`）
+形态完全一致，纯静态无法区分 —— 这类会保留，属于可接受的噪声。
+
+### RG-BUG-014：内网 IP 正则放过越界八位组
+
+`\d{1,3}` 允许 0-999，于是 `10.26.424.298`（末段 424、298 都越界）被当成内网 IP 报 medium。
+改用合法八位组 `(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)`，并保留 RG-BUG-012 的 `127.`/`169.254.` 排除。
+
+顺带踩到一个自己挖的坑：`10.` 分支写成两段八位组，导致 `10.28.1.165` 反而不匹配了 ——
+已修正为四段，测试里固化了 7 个正例 + 5 个反例。
+
+### RG-BUG-015：三元表达式的冒号被当成对象属性
+
+`hardcoded_crypto_key` 报 high，证据是 `key:"values"`。真实代码是压缩后的迭代器：
+
+```js
+"keys"===t ? r.key : "values"===t ? r.value : [r.key,r.value]
+//                ^^^^^^^ 成员访问 + 三元冒号，跟加密毫无关系
+```
+
+原有降噪只处理"匹配点前是 `{` `[` `,` `:`"的对象字面量位置，漏掉了成员访问这一形态。
+
+**修法**：新增 `_is_member_access_identifier()` —— 分隔符是 `:` 且标识符前是 `.` 时判定为
+三元/switch 冒号，跳过。`=` 的成员赋值（`obj.secret="..."`）仍然上报，避免把真密钥吃掉。
+
+## [1.3.5] — 2026-10-21
+
+### RG-SOAP-001：SOAP / WSDL 服务面发现
+
+**缺陷**：工具只认 `.do` / `.jsp` / `.action` 这类 HTTP 后缀，`/services/*?wsdl`
+这种 SOAP 端点到目前为止**从来没被请求过**。企业 Java 系统的同步接口几乎不鉴权，
+WSDL 直接把方法清单交出去，而方法名本身就是攻击面。
+
+**实测代价**（hcm.zsins.com:8888）：漏掉 **9 个未授权 SOAP 服务、约 100 个业务方法**，
+其中 `ProcessService.initExecuteSql(sql, ...)` 直接吃 SQL 字符串，
+`HrService.createUser/removeUser` 可写库，`HrSoapService.getSysEtoken` 返回令牌。
+而工具当次报告只有 7 条 `login_surface`/`info` —— 这整片是空白。
+
+**改了什么**：
+
+* 新增 `rotor_goddess/soap.py`：
+  * `SOAP_ROOT_PATHS` —— XFire / Axis / Axis2 / CXF / .NET 的厂商默认根路径（14 条，通用）
+  * `looks_like_wsdl()` / `parse_wsdl()` —— 抽 targetNamespace、address、operation 与参数名
+  * `classify_operation()` —— 按**方法名语义**归类：`sql_execution`(critical) /
+    `data_write`(high) / `token_disclosure`(high) / `credential_oracle`(medium) / `data_read`(low)
+  * `service_names_from_listing()` —— 从目录列举页、聚合 WSDL、链接三种形态抽服务名
+  * `build_findings()` —— 每服务 1 条 `soap_endpoint_exposed`(medium) + 每类高危聚合 1 条
+* `scanner.py` 新增 `_probe_soap()`，挂在 `--discover` 阶段末尾（有界：≤16 根路径 + ≤12 服务）
+
+**关键坑（已写进注释）**：XFire 的服务列表页是以 **HTTP 404 状态码**返回的，
+正文才是 `Available Services:` 列表。第一版按状态码丢包，导致 `/services/` 被判死、
+一个服务名都拿不到。现在只挡传输层错误，状态码交给内容判定。
+
+**验证**（hcm.zsins.com:8888，`--discover`）：
+
+| 指标 | v1.3.4 | v1.3.5 |
+|---|---|---|
+| 接口数 | 90 | **99**（+9 个 `/services/*`） |
+| 发现数 | 7 | **36**（+29 条 SOAP） |
+| 请求数 | 267 | 291 |
+| 严重度 | 7×info | **1 critical + 8 high + 13 medium + 7 low + 7 info** |
+
+9 个服务全部确认：`HrChangeInfoService` / `HrInfoservice` / `HrService` / `HrSoapService` /
+`HrpService` / `HrpServices` / `HrpSynService` / `ProcessService` / `SynToADService`。
+
+
+### RG-SOAP-003：SOAP 发现只对一家厂商成立（换站全瞎）
+
+**这轮是拿第二个站点（CXF 栈）验证 RG-SOAP-001 时暴露的 —— 典型的"只在一个目标上调通"缺陷。**
+
+真实现象：目标 `/<app>/webservice/` 下有 CXF 服务列表页，`?wsdl` 可读、8 个方法全部未授权。
+curl 一行就能看到，工具扫描三遍**全是 0 接口 0 发现**。拆开是三个独立故障叠在一起：
+
+| # | 故障 | 后果 |
+|---|---|---|
+| 1 | `soap_root_candidates()` 只拼**域名根** | CXF 默认部署在应用上下文下 `/app/webservice/`，一个候选都命中不了 |
+| 2 | 列举页只认 `/services/<name>` 形态 | CXF 用 `<span class="porttypename">` + `?wsdl` 链接，抽不出任何服务 |
+| 3 | `parse_wsdl()` 只吃 `<xsd:element>` | CXF 的 WSDL **没有 `<wsdl:types>`**，方法只写在 `<wsdl:portType>` 里 → 解析出 0 个方法，整片服务面被判成"不存在" |
+
+**修法（全部通用，无站点特征）**：
+
+* `soap_root_candidates()` —— 域名根 **和** 当前应用上下文下两种形态交替输出；
+  `SOAP_ROOT_PATHS` 补 `/webservice/` `/webService/` `/servlet/services/`
+* 新增 `wsdl_urls_from_listing()` —— 列举页上只要有 `?wsdl` 链接就直接用，
+  **不再靠猜服务名拼路径**（这是跨容器最稳的办法：XFire/Axis/Axis2/CXF/.NET 页面结构完全不同，
+  但都会把 WSDL 地址印在页面上）
+* `parse_wsdl()` 补 `<wsdl:portType><wsdl:operation name>` 解析，按方法名去重与 types 结果合并
+* `_probe_soap()` 内部按「命名空间 + 方法集合」做**语义去重** —— 同一服务会被多条路径命中
+  （XFire 列举页给的是 `//services/X`，兜底拼的是 `/services/X`，URL 不同服务同一个），
+  不做语义去重会把 9 个服务数成 18 个
+
+**验证（第二个站点，CXF 栈）**：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 接口 | 0 | **1**（`/app/webservice/mobileService?wsdl`） |
+| 发现 | 0 | **2**（`soap_endpoint_exposed` medium + `soap_data_write` high） |
+| 方法 | 0 | **8**（`SaveNewTask` `updateTaskState` … 全部未授权） |
+
+**回归**：
+
+| 站点 | 栈 | 修前 | 修后 | 结论 |
+|---|---|---|---|---|
+| 宏景 | XFire | 9 服务 / 98 接口 / 36 发现 | 9 / 98 / 36 | 一条没丢 |
+| seepln | Spring/网关 | 99 接口 / 17 发现 | 99 / 17 | 无 SOAP 误报 |
+
+> 回归中第一版把宏景数成 18 个服务 —— 那就是上面第 4 条语义去重缺位的表现，被这一轮抓掉了。
+
+**测试**：新增 `TestSoapGeneralisation` 8 例（应用上下文候选、CXF 列举页解析、
+portType-only WSDL 解析、types+portType 不重复）。全套 `246 passed, 1 skipped`。
+
+
+**RG-SOAP-002（同批修的第二个缺陷）**：`soap_endpoint_exposed` 的 evidence 原先
+`sorted(operation_names)[:12]` —— 一个 23 方法的服务会静默丢掉 11 个名字。
+实测宏景 9 个服务共 **119 个方法，报告里只写出 79 个，40 个名字在报告中完全查不到**，
+"照报告做人工测试"必然漏方法。现放宽到 `MAX_OPERATIONS_IN_EVIDENCE = 60`，
+超出时明确写「另有 N 个未列出」而不是静默截断；类别聚合列表同样处理。
+
+**测试**：`tests/test_v135_soap.py` 44 个用例（WSDL 解析、方法归类、列表页解析、
+候选构造，以及"模块内不得出现站点特征串"的硬约束自检）。全套 `238 passed, 1 skipped`。
+
+**未做（诚实记录）**：只做"发现 + 定性"，**不自动发送危险方法调用**。
+`initExecuteSql` / `createUser` 这类方法的实际可利用性需人工确认（凭据门、`conn` 参数等），
+写进 finding 的 `detail` 交给人工，避免工具在生产系统上误执行写操作。
+
+## [1.3.4] — 2026-10-21
+
+**第三个站点复测（宏景 e-HR：Tomcat + GBK + ExtJS/JQuery 多页 JSP）。**
+这轮抓到的最严重一条不是"漏报"而是"**过度过滤**"——工具把 59 条真实接口当成垃圾页扔了，
+其中就包括 `GetPasswordServlet`、`select_user_obj.do` 这类最该看的入口。
+
+复测数据（同一目标 hcm.zsins.com:8888，v1.3.3 → v1.3.4）：
+
+| 指标 | v1.3.3 | v1.3.4 |
+|---|---:|---:|
+| **认出的真实接口** | **9** | **34~39** |
+| 其中「存在但需认证」 | 0（全被当壳页丢了） | **30** |
+| 被判为壳页 | 59 | 29 |
+| findings | 11 | **7** |
+| 其中误报 | **5** | **0** |
+
+seepln（第二个站点）回归：接口 99→99、已验证 9→9、**没有丢任何接口**，
+findings 21→17，少掉的 4 条全是误报（`Password: 'Change Password'` 这类 UI 文案）。
+
+| 编号 | 缺陷 | 根因 | 修法 |
+|---|---|---|---|
+| RG-BUG-014 | 认证墙被当成壳页丢弃 | `uniform` 判定只看"多路径同摘要"，把「兜底页」与「未认证返登录页」混为一谈 | 用基线摘要做判别：同摘要＝壳页，不同摘要且是登录页＝`auth_walled`，单列一栏 |
+| RG-BUG-010 | 非 UTF-8 站点 JS 全乱码 | 无 charset 时 requests 给 ISO-8859-1，latin-1 能解任意字节 → 直接命中，`gb18030` 从未被试 | 声明优先；无声明时严格 UTF-8 直接采信，否则按"CJK/替换符/控制符/私用区/韩汉混排/假名"打分取胜者 |
+| RG-BUG-011 | UI 文案被当高熵密钥 | 正则从 `PASSWORD` 起匹配，把 `PLEASE_FILL_NEW_PASSWORD` 截成 `PASSWORD`；乱码值看着像密钥 | 向左补全完整标识符 + 剔除 UI 词汇 + 右值必须是紧凑 ASCII |
+| RG-BUG-012 | 回环地址算「内网泄露」 | 正则里写了 `127\.`，JSDoc 示例 `http://127.0.0.1:8080` 被报 medium | 去掉 `127.`，只保留 10/172.16-31/192.168 |
+| RG-BUG-013 | vendor bundle 的 findings 未过滤 | 接口侧有 vendor 过滤，findings 侧没有；ExtJS 本体的 `<input type="file">` 被当业务上传口 | vendor 名单补 ExtJS/Dojo/Select2 等 + 路径特征；`upload_surface`/`login_surface` 在 vendor 里整条丢弃 |
+| RG-BUG-015 | 中间件盲区 | 静态清单只有 Tomcat 的 `/manager/html`；Tomcat 根 404 时不做 context-path 探测 | 补 JBoss/WebLogic/WebSphere/Jenkins 等分组；敏感路径**按组轮转 + 组内按严重度排序**探测；入口 404 时从域名标签推上下文路径 |
+
+**隐藏的一条**：`standalone_sensitive` 的每类预算只有 15，89 条静态路径按字母序探，
+前面的通用路径（`/.env`、`/actuator/*`）把预算吃光，**JBoss 那组一条都没探到**。
+这与 RG-DISC-006 是同一类"分桶饿死"，已用组间轮转 + 头两组整组优先解决。
+
+**复测中又抓到两个自己引入的问题，一并修掉：**
+
+| 编号 | 问题 | 修法 |
+|---|---|---|
+| RG-BUG-016 | 「需认证」标签只凭响应体里有密码框就打，seepln 的 404 页头部挂着登录弹窗 → 136 条 404 全被标成需认证 | 标签必须由 uniform 判定确认（共享摘要 ≠ 基线摘要）才置位；单条不构成认证墙，只按普通 200 收下 |
+| RG-BUG-017 | `requests` 默认跟随跳转，`302 → 登录页` 最终只剩 200，跳转链丢失，报告里看不出墙是 302 拦的 | `ProbeResult` 新增 `redirect_chain`（取 `response.history`），认证墙备注里带上「302 → .../hrlogon.jsp」 |
+
+这两条说明一件事：**认证墙的判据是"与不存在路径的响应做对照"，不是"页面里有没有登录框"。**
+seepln 的结果正好反证了这一点（需认证 0 条，与实际相符）。
+
+测试：`193 passed, 1 skipped`（新增 `tests/test_v134_fixes.py` 51 条）。
+
+---
+
 ## [1.3.3] — 2026-10-21
 
 **第二个站点复测（传统 jQuery 多页应用）。v1.3.2 的 5 个 SPA 修复在这个站点一个都没被触发

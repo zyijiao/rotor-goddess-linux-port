@@ -42,6 +42,7 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         f"<td>{item.status if item.status is not None else '-'}</td>"
         f"<td>{item.attempts}</td>"
         f"<td>{'YES' if item.inconclusive else 'no'}</td>"
+        f"<td>{'YES' if item.auth_walled else 'no'}</td>"
         f"<td><a href='{html.escape(item.url, quote=True)}'>{html.escape(item.url)}</a></td>"
         f"<td><code>{html.escape(' + '.join(item.components))}</code></td>"
         f"<td>{html.escape('; '.join(item.reasons))}</td>"
@@ -128,6 +129,11 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
     stats_cards = "".join(
         f"<div class='card'>{html.escape(name)} {value}</div>" for name, value in stats.items()
     )
+    # RG-COMPOSE-005：构建期 env 检测到的 API 基址。业务代码里的相对路径要拼上它
+    # 才是真正可访问的地址，只报相对路径会让使用者点到 SPA 首页。
+    api_base_cards = "".join(
+        f"<div class='card'>API 基址 {html.escape(base)}</div>" for base in report.api_bases
+    )
     document = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Rotor Goddess Linux Report</title>
 <style>
@@ -138,14 +144,15 @@ code{{white-space:pre-wrap;word-break:break-all}} .summary{{display:flex;gap:1re
 .card{{background:#1f2937;padding:1rem;border-radius:.5rem}}
 </style></head><body>
 <h1>Rotor Goddess Linux 扫描报告</h1>
-<p>目标：<code>{html.escape(report.target)}</code></p>
+<p>目标：<code>{html.escape(report.target)}</code>{f" ｜ 工具版本：<code>{html.escape(report.tool_version)}</code>" if report.tool_version else ""} ｜ 开始：{html.escape(report.started_utc)}{f" ｜ 结束：{html.escape(report.finished_utc)}" if report.finished_utc else ""}</p>
 {status_card}
 {waf_card}
-<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div><div class="card">接口 {len(report.endpoints)}</div><div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
+<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div><div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
 <h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
 <h2>异域 baseURL 关联证据（RG-COMPOSE-003，仅串联不扫描）</h2><table><thead><tr><th>关联</th></tr></thead><tbody>{external_api_rows}</tbody></table>
 <h2>威胁匹配</h2><table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>说明</th></tr></thead><tbody>{findings}</tbody></table>
-<h2>路径发现候选</h2><p><small>「不确定」列标 YES 表示该候选的 404 不能证明接口不存在（路径/方法未获运行时确认，RG-BUG-005）。</small></p><table><thead><tr><th>分数</th><th>类型</th><th>方法</th><th>已探测</th><th>有效</th><th>状态</th><th>尝试</th><th>不确定</th><th>URL</th><th>组成</th><th>理由</th><th>基线</th><th>重定向</th><th>备注</th></tr></thead><tbody>{candidates}</tbody></table>
+<h2>路径发现候选</h2><p><small>「不确定」列标 YES 表示该候选的 404 不能证明接口不存在（路径/方法未获运行时确认，RG-BUG-005）。<br>
+「需认证」列标 YES 表示该路径**存在**，但未认证时返回登录页（与「不存在的路径返 404」相对照得出，RG-BUG-014）——这类是需要凭据的真接口，不是壳页噪声。</small></p><table><thead><tr><th>分数</th><th>类型</th><th>方法</th><th>已探测</th><th>有效</th><th>状态</th><th>尝试</th><th>不确定</th><th>需认证</th><th>URL</th><th>组成</th><th>理由</th><th>基线</th><th>重定向</th><th>备注</th></tr></thead><tbody>{candidates}</tbody></table>
 <h2>页面</h2><table><thead><tr><th>状态</th><th>URL</th><th>长度</th><th>尝试</th><th>标题</th><th>观测方式</th><th>指纹</th><th>WAF</th><th>错误</th></tr></thead><tbody>{pages}</tbody></table>
 <h2>只读运行时路由</h2><table><thead><tr><th>框架</th><th>模式</th><th>模板</th><th>路由</th><th>URL</th><th>来源 frame</th></tr></thead><tbody>{runtime_routes}</tbody></table>
 <h2>接口与路径证据</h2><table><thead><tr><th>已验证</th><th>置信度</th><th>来源类型</th><th>方法</th><th>URL</th><th>来源</th><th>备注</th></tr></thead><tbody>{endpoint_rows}</tbody></table>

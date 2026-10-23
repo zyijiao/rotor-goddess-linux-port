@@ -59,10 +59,35 @@ def is_vendor_source(url: str) -> bool:
     return bool(VENDOR_SOURCE_RE.search(lowered)) or "/vendor/" in lowered or "/lib/" in lowered
 
 
+# RG-BUG-017：sourcemap 的 sourcesContent 会被当作 JS 扫一遍，里面的
+# `./App.vue`、`src/api/geo.ts` 这类**源码文件相对路径**会被解析成
+# `https://host/js/App.vue` 并进入接口清单（audit.zsins.com 实测 595/1101）。
+# 源码后缀与静态资源一样，都不是接口。
 NOISE_EXT = (
     ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".swf", ".mp4", ".webm", ".mp3",
+    # 源码文件（sourcemap sources / 构建产物路径）
+    ".vue", ".ts", ".tsx", ".jsx", ".mjs", ".cjs",
+    ".scss", ".sass", ".less", ".styl", ".coffee",
 )
+# RG-BUG-018：静态目录前缀。此前 discovery.py / scanner.py 各抄一份，
+# 改一处漏两处；统一收敛到本模块，其余模块一律 import，禁止再复制。
+# RG-BUG-019 / RG-BUG-020：站点根一级目录里这些**不是业务接口**，分两类：
+#   1. 静态资源目录（`/js/`、`/assets/`…）—— date-fns 语言码 `/js/ar-sa` 就是这么进来的
+#   2. 开发期约定目录（`/mock/`）—— webpack devServer / MSW 的 mock 数据，
+#      构建产物里只是模板残留，线上根本没有这些路由
+# 只比较**第一段**：`/api/sys/upload/img` 里的 `img` 只是路径片段，不能误杀。
+NON_API_ROOT_SEGMENTS = frozenset(
+    {
+        "js", "css", "img", "image", "images", "icons", "icon", "fonts", "font",
+        "dist", "assets", "static", "public", "build", "node_modules",
+        "media", "video", "audio", "locales", "locale", "lang", "i18n",
+        "mock", "mocks", "__mocks__",
+    }
+)
+
+
+NOISE_PREFIX = ("/static/", "/dist/", "/assets/", "/public/", "/build/")
 PARAMETER_RE = re.compile(r"[?&]([A-Za-z_][A-Za-z0-9_.\[\]-]{0,100})=")
 
 
@@ -126,10 +151,16 @@ def extract_from_script(text: str, base: str) -> tuple[set[str], set[str], set[s
                 endpoints.add(url)
     for match in PATH_RE.finditer(text):
         raw = match.group("path").rstrip("),;}")
-        if len(raw) < 2 or any(raw.lower().endswith(ext) for ext in (".png", ".jpg", ".gif", ".svg", ".woff", ".ttf")):
+        # 这里原先只挡图片/字体，NOISE_EXT 里的 .js/.css/.vue/.ts 全放行，
+        # 与其它分支不一致 —— 统一改用 NOISE_EXT 单一来源。
+        if len(raw) < 2 or any(raw.lower().endswith(ext) for ext in NOISE_EXT):
             continue
         path_only = raw.split("?", 1)[0]
         if re.search(r"[\\^$*+{}[\]|()]", path_only):
+            continue
+        # RG-BUG-016：PATH_RE 只要求"引号内以 / 开头"，压缩 JS 里
+        # `/0q/z` `/F7N` `/5zm` 这类模块名碎片会整片漏进接口列表（靶站实测 153/161 是假的）
+        if not _looks_like_path_shape(raw):
             continue
         if url := normalize_url(raw, base):
             endpoints.add(url)
@@ -165,6 +196,62 @@ ROOT_REL_RE = re.compile(
     r"(?P<quote>[\"'])(?P<path>[A-Za-z0-9_][A-Za-z0-9_\-.]{1,200}/[A-Za-z0-9_\-./]{1,200})(?P=quote)",
     re.IGNORECASE,
 )
+# RG-BUG-016：ROOT_REL_RE 只要求"引号内带斜杠且以字母数字开头"，于是压缩产物里
+# 大量非路径字符串被当接口上报（靶站实测 31/31 全是垃圾）。三类根因：
+#   1. 模块名碎片   "0q/z" "4oU/" "wZ/5"     —— 短且大小写混杂
+#   2. CSS 数值     "3.6px/2px"              —— 前端 inline style 简写
+#   3. 日期格式     "MM/DD/YYYY" "YYYY/M/D"  —— 组件库的 format 常量
+# 这里按"段"做通用形态判定，不含任何站点特征。
+_DATE_FORMAT_SEG_RE = re.compile(r"^(?:Y{2,4}|M{1,4}|D{1,2}|H{1,2}|h{1,2}|m{1,2}|s{1,2}|SSS)$")
+_CSS_VALUE_SEG_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?(?:px|em|rem|vh|vw|vmin|vmax|pt|pc|%|fr|s|ms|deg|turn)?$", re.IGNORECASE)
+#: "像目录名"的段：字母开头，>=3 字符，只含字母数字与 _ -
+_WORD_SEG_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-]{2,}")
+# HTML rel / link 关系词，成对出现时是标签属性而不是接口
+_LINK_REL_TOKENS = frozenset({
+    "prefetch", "preload", "preconnect", "dns-prefetch", "modulepreload",
+    "stylesheet", "icon", "manifest", "canonical", "alternate", "appendix",
+})
+
+
+def _looks_like_path_shape(raw: str) -> bool:
+    """判断一段路径到底是接口/模块根，还是压缩产物里的噪声。
+
+    同时接受 `saleTest/mobileTest`（无前导斜杠）和 `/api/v1/user` 两种形态。
+
+    靶站实测的噪声形态（全部来自压缩 JS）：
+      * 模块名碎片  `/0q/z` `/4O/9` `/5zm` `/GqU` `/b8u`
+      * CSS 数值    `3.6px/2px`
+      * 日期格式    `MM/DD/YYYY`
+      * HTML rel 词 `prefetch/preload`
+      * 拼接残渣    `cq/+`
+
+    同时必须保住真东西（换个站就丢过）：`/Seepln-User/` `/Glp/` `/Starbucks/`
+    `/Trident/4.0` `/jobClient/` —— 所以**不能**按"含大写就丢"这种粗暴规则判。
+    """
+    path_only = re.split(r"[?#]", raw, maxsplit=1)[0]
+    # 去掉 servlet 容器附在路径里的会话参数（hcmlogon.do;jsessionid=xxx）
+    path_only = re.sub(r";jsessionid=[^/?#]*", "", path_only, flags=re.IGNORECASE)
+    path_only = re.sub(r"^(?:\.{1,2}/)+", "", path_only).lstrip("/")
+    # 路径里不会出现 base64/拼接运算符：(/cq/+ 、/i6+/)
+    if re.search(r"[^\w/.~%;\-]", path_only):
+        return False
+    segments = [seg for seg in path_only.split("/") if seg]
+    if not segments:
+        return False
+    # 整段都是 CSS 数值 / 日期格式 / rel 词 → 不是路径
+    if all(_CSS_VALUE_SEG_RE.match(seg) for seg in segments):
+        return False
+    if all(_DATE_FORMAT_SEG_RE.match(seg) for seg in segments):
+        return False
+    if all(seg.lower() in _LINK_REL_TOKENS for seg in segments):
+        return False
+    # 首段以数字开头 → 版本号/编码碎片（0q/z、4O/9、5zm、500）
+    if segments[0][0].isdigit():
+        return False
+    # 至少要有一段像正常目录名：字母开头、>=3 字符、只含字母数字/下划线/连字符
+    return any(_WORD_SEG_RE.fullmatch(seg) for seg in segments)
+
+
 # JS 变量赋值: var name = <expr>;
 VAR_ASSIGN_RE = re.compile(r"\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*([^;]+);")
 # 拼接使用: <var>[0] + "frag"  或  <var> + "frag"
@@ -291,6 +378,8 @@ def extract_root_relative(text: str, base: str) -> set[str]:
         if any(raw.lower().endswith(ext) for ext in NOISE_EXT):
             continue
         if re.search(r"[\\^$*+?{}[\]|()\s]", raw):
+            continue
+        if not _looks_like_path_shape(raw):
             continue
         # 优先接口扩展名；无扩展名时要求至少两级路径且形似业务路径
         if not INTERFACE_EXT_RE.search(raw):
@@ -666,6 +755,17 @@ def extract_wrapper_calls(text: str) -> list[tuple[str, str, str, str, int]]:
         path = match.group("path")
         if not path.startswith(("/", "./", "../")) and "/" not in path:
             continue
+        # RG-BUG-016：压缩后的 webpack require 函数（`n` / `l` / `t`）会被
+        # extract_wrapper_definitions 误认成"把形参当 URL 的薄封装"，
+        # 于是 `n("4/ic")` `n("GqU")` `n("b8u")` 这类模块加载全被当成接口
+        # （靶站实测 153 条假接口里绝大多数出自这里）。
+        # 真正的 URL 参数要么带前导斜杠，要么是多段且有一段是正常目录名。
+        if not path.startswith(("/", "./", "../")):
+            _segs = [seg for seg in re.split(r"[?#]", path, maxsplit=1)[0].split("/") if seg]
+            if len(_segs) < 2 or not any(len(seg) >= 3 and seg.isalpha() for seg in _segs):
+                continue
+        if not _looks_like_path_shape(path):
+            continue
         key = (path, definition["method"], definition["client"])
         if key in seen:
             continue
@@ -770,6 +870,44 @@ def extract_mount_declarations(text: str) -> set[str]:
 def is_i18n_source(url: str) -> bool:
     """语言包/翻译资源文件不是业务路由或接口来源。"""
     return bool(I18N_SOURCE_RE.search(urlsplit(url).path or ""))
+
+
+# ===== RG-COMPOSE-005：构建期 env 配置里的 API 基址 =====
+# Vue CLI / webpack DefinePlugin 会把 `process.env.VUE_APP_API_BASE_URL` 在**构建期**
+# 内联成字面量，产物里剩下的形态是普通对象属性：
+#   const n={VUE_APP_API_BASE_URL:"https://host//api", VUE_APP_FILE_BASE_URL:"http://10.0.0.2"}
+# 这种写法不是 `axios.create({baseURL})`，CLIENT_BASE_RE 匹配不到（audit.zsins.com 实测）。
+# 键名按"通用命名约定"识别，不针对任何站点硬编码。
+ENV_BASE_KEY_RE = re.compile(
+    r"(?:BASE_?URL|BASE_?PATH|API_?URL|API_?PREFIX|API_?HOST|API_?ROOT"
+    r"|SERVER_?URL|SERVICE_?URL|CONTEXT_?PATH|GATEWAY_?URL)",
+    re.IGNORECASE,
+)
+# 全大写常量键 + 字符串字面量值（env 配置对象/常量表）
+ENV_BASE_ENTRY_RE = re.compile(
+    r"(?<![\w$.])(?P<key>[A-Z][A-Z0-9_]{2,48})\s*:\s*"
+    r"(?P<quote>[\"'])(?P<url>[^\"'\r\n]{1,300})(?P=quote)"
+)
+
+
+def extract_env_base_urls(text: str) -> list[tuple[str, str]]:
+    """返回 `[(键名, 基址原文)]`，只收键名像 base/api 地址的那些。
+
+    值可以是绝对 URL（`https://host//api`）或相对路径（`/api`）；
+    是否采纳由调用方按"与源同源 / 相对"再筛一次。
+    """
+    results: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for match in ENV_BASE_ENTRY_RE.finditer(text):
+        key = match.group("key")
+        if not ENV_BASE_KEY_RE.search(key):
+            continue
+        url = match.group("url").strip()
+        if not url or (key, url) in seen:
+            continue
+        seen.add((key, url))
+        results.append((key, url))
+    return results
 
 
 # ===== RG-COMPOSE-004：axios client base 与请求拦截器前缀 =====

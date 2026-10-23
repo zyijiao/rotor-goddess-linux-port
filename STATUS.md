@@ -12,13 +12,102 @@
 
 ## 一、未完成（按优先级）
 
-**当前没有 P1 / P2 代码待办。** v1.3.3 已修掉第二个站点复测暴露的全部缺陷（见第二节 二 A），
-v1.3.2 修掉第一个站点的全部缺陷（见第二节 A），v1.3.1 把此前 11 条全部落地。
+**当前没有 P1 / P2 代码待办。** v1.3.4 已修掉第三个站点复测暴露的全部缺陷（见第二节 二 A），
+v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修掉第一个站点（见第二节 二 C）。
 剩下的是「真实环境复核」这类动作，不是代码缺陷，见第四节。
 
 ---
 
-## 二 二 A、v1.3.3 本轮完成（第二个站点复测暴露的 4 个缺陷）
+## 二 A0、v1.3.6 第二批（RG-BUG-017 / 018，第五个站点）
+
+> 来源：`audit.zsins.com`（Vue CLI + SPA catch-all + 7.2MB vendor bundle）
+
+| 缺陷 | 现象 | 修复 | 状态 |
+|---|---|---|---|
+| **RG-BUG-017** | 1101 个接口里 529 个 `.vue` + 66 个 `.ts` —— sourcemap 的 `sourcesContent` 被当 JS 扫，源码相对路径被解析成接口 | `NOISE_EXT` 补源码后缀；**消除 `NOISE_EXT`/`NOISE_PREFIX` 的三处重复定义**（收敛到 `extractors.py`）；`PATH_RE` 分支改用统一常量 | ✅ |
+| **RG-BUG-018** | 探针已判 116 个候选为 `matches not-found baseline`，但 `report.endpoints` 一个没少（提取清单未回写探针结论），报告"接口数"与"壳页/有效数"自相矛盾 | 新增 `Scanner._drop_catch_all_endpoints()`，剔除有探针实证的兜底页；401/403/405/未探测一律保留 | ✅ |
+
+| **RG-COMPOSE-005** | 报告里是 `/sys/user/querySysUser`，真实地址是 `/api/sys/user/querySysUser` —— 点开只得 SPA 首页 | 新增 `extract_env_base_urls()` 识别 DefinePlugin 内联的 env 配置；`detect_env_api_prefix()` 做嵌套前缀收敛；`should_apply_env_prefix()` 守卫；流水线**最后一步**改写 | ✅ |
+
+| **RG-BUG-019** | 40 条 `/js/ar-sa`、`/js/de-at` 等 date-fns 语言码被当成接口 | `STATIC_ROOT_SEGMENTS` 归一级静态目录，`Scanner._is_noise_endpoint()` 只比第一段 | ✅ |
+
+| **RG-BUG-020** | 15 条 `/mock/api/*`、`/mock/vxe/*` 与 `mce_host` 被当成接口 | `NON_API_ROOT_SEGMENTS` 纳入 mock 系列；`_is_noise_endpoint()` 增加根路径判定 | ✅ |
+
+**实测**：audit.zsins.com **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
+**349/349 全部带 `/api` 前缀**（覆盖率 100%），抽样 14 条复核 0 条 SPA 假路径。
+**346 用例：345 passed, 1 skipped。**
+
+**下一轮（未做）**：
+- 剩余 40 条无前缀项全是 `/js/ar-sa`…`/js/en-nz` 这类 **i18n 语言码**，以及模板自带的 `/mock/api/*`
+- 发现噪声：53 条里约 50 条是 vendor 误报（`KEY='findIndex'`、`token:"comment"`）
+
+---
+
+## 二 A00、v1.3.6 本轮完成（压缩产物噪声 + 两个正则越界）
+
+> 三条全部由**第四个验证站点**（UmiJS 压缩单文件靶站 `hs.zsins.com`）暴露，
+> 在宏景（XFire/GBK/多页）和 seepln（jQuery 多页）上一条都看不出来。
+
+- **RG-BUG-016**（最严重）：压缩 JS 产出整片假接口 —— 172 条里 **153 条是垃圾**
+  （模块名碎片 `/0q/z` `/GqU` `/b8u`、CSS 数值 `/3.6px/2px`、日期格式 `/MM/DD/YYYY`）。
+  三个漏点叠加：`extract_wrapper_calls` 把 webpack 的 `n("4/ic")` 当接口调用、
+  `PATH_RE` 循环零形态校验、`ROOT_REL_RE` 过宽。
+  修法：新增 `_looks_like_path_shape()` 统一判定，三处调用点全部接入。
+  **反面教训**：第一版按"含大写就丢"写，直接杀掉 seepln 15 个真实模块根
+  （`/Seepln-User/` `/Glp/` `/Starbucks/`…），改成"整段全是噪声特征才丢"才正确。
+- **RG-BUG-014**：`internal_ip` 用 `\d{1,3}` 放过 `10.26.424.298`（424/298 越界）。
+  改用合法八位组；修正过程中自己把 `10.` 分支写成两段导致 `10.28.1.165` 漏报，已补第四段。
+- **RG-BUG-015**：`hardcoded_crypto_key` 把三元冒号 `r.key:"values"` 当 high 密钥。
+  新增成员访问判定，`=` 的成员赋值仍上报。
+
+**验证**：hs 172→97 接口（5→3 发现，两条误报消失）/ seepln 99→97（丢的 2 条是站点根与静态目录）/
+宏景 99→97（丢的是等价形式）。真接口零丢失。**311 用例：310 passed, 1 skipped。**
+
+## 二 A0、v1.3.5 本轮完成（SOAP/WSDL 整片协议面漏扫）
+
+### RG-SOAP-001 ✅ 工具不做 SOAP 发现，漏掉 9 个未授权服务 / 约 100 个方法
+
+- **现象**：只探 `.do`/`.jsp`/`.action` 后缀，`/services/*?wsdl` 从未被请求。
+  实测站点上有 9 个 XFire 服务全部未授权，WSDL 直出方法清单。
+- **修复**：新增 `rotor_goddess/soap.py` + `scanner._probe_soap()`。
+  14 条厂商默认根路径 → 抽服务名 → 拉 `?wsdl` → 解析 operation/参数 →
+  按方法名语义分 5 类打标（`sql_execution` critical / `data_write`·`token_disclosure` high /
+  `credential_oracle` medium / `data_read` low）。
+- **坑**：XFire 列表页是 **404 状态码 + 正常正文**，按状态码丢包会全军覆没。
+- **验证**：接口 90→99，发现 7→36（1 critical + 8 high + 13 medium + 7 low + 7 info）。
+- **RG-SOAP-003**（第四个站点验证暴露）：SOAP 发现只对 XFire 一家成立。
+  根路径只试域名根（CXF 在 `/app/webservice/`）、列举页只认 `/services/<name>`、
+  `parse_wsdl` 只吃 `<xsd:element>`（CXF 无 `<wsdl:types>`，方法在 `<wsdl:portType>`)。
+  修法：应用上下文候选 + 直接从列举页抽 `?wsdl` 链接 + portType 兜底 + 语义去重。
+  验证站点从 0 接口/0 发现 → 1 接口/2 发现；宏景 9/98/36、seepln 99/17 均无回归。
+- **RG-SOAP-002**（同批）：finding 里方法名 `[:12]` 截断 → 119 个方法只写出 79 个，丢 40 个。
+  放宽到 60 + 超出时写明「另有 N 个未列出」。
+- **测试**：`tests/test_v135_soap.py` 52 例；全套 246 passed / 1 skipped。
+
+## 二 A、v1.3.4 本轮完成（第三个站点复测暴露的 6 个缺陷）
+
+第三个站点是**宏景 e-HR**（Tomcat/Coyote + GBK + ExtJS/jQuery 多页 JSP，ActiveX 客户端）。
+这轮最严重的不是漏报，是**过度过滤**：工具把 59 条真实接口当垃圾页扔了。
+
+| 编号 | 缺陷 | 修复位置 | 验证 |
+|---|---|---|---|
+| RG-BUG-014 | 认证墙被当成壳页丢弃（59 条真接口被剔除，含 `GetPasswordServlet`） | `scanner.py` `_probe_candidate` uniform 判定 + `_looks_like_auth_page()`；`models.py` `auth_walled`；`reporting.py` 新增「需认证」列 | 认出的接口 **9 → 39**，30 条单列为需认证；壳页 59 → 29；3 条单测 |
+| RG-BUG-010 | 非 UTF-8 站点 JS 全乱码（`请填写新密码` → `ÇëÌîÐ´ÐÂÃÜÂë`） | `scanner.py` `_decode_body()` + `_text_quality()` | GBK/Big5/Shift_JIS/UTF-8 8 形态单测全过 |
+| RG-BUG-011 | UI 文案被当高熵密钥（`PLEASE_FILL_NEW_PASSWORD`） | `threats.py` `_secret_assignment_is_real()` | 5 条误报形态 + 4 条真密钥单测 |
+| RG-BUG-012 | 回环地址算「内网泄露」 | `threats.py` `internal_ip` 正则去掉 `127.` | 3 条回环 + 3 条真内网单测 |
+| RG-BUG-013 | vendor bundle 的 findings 未过滤（ExtJS 的 file input） | `threats.py` `VENDOR_HINT_RE`/`VENDOR_PATH_HINT_RE`/`VENDOR_DROP_KINDS` | findings 11 → 7，误报 5 → 0 |
+| RG-BUG-015 | 中间件盲区 + 敏感路径预算饿死 | `discovery.py` `SENSITIVE_PATH_GROUPS`/`interleave_sensitive()`/`sensitive_path_rank()`；`scanner.py` `_context_path_candidates()` | JBoss 整组 7 条全部探测到；8088/8889 生成并探测上下文路径 |
+| RG-BUG-016 | 复测中发现的自伤：「需认证」只凭密码框就打标，seepln 的 404 页带登录弹窗 → 136 条 404 被误标 | `scanner.py` `_probe_candidate`：标签只在 uniform 确认后置位 | seepln 需认证 0 条（与事实相符），hcm 29 条 |
+| RG-BUG-017 | 302→登录页 的跳转链被 requests 内部吃掉，报告只剩 200 | `ProbeResult.redirect_chain` 取 `response.history`，写进认证墙备注 | 备注显示 `302 http://.../hrlogon.jsp` |
+
+**次生发现**：`standalone_sensitive` 每类预算只有 15，89 条静态路径按字母序探 →
+JBoss 那组一条都没探到（与 RG-DISC-006 同类的"分桶饿死"）。改为组间轮转 + 头两组整组优先。
+
+**回归**：seepln 接口 99→99、已验证 9→9、零丢失；findings 21→17，少掉的全是误报。
+
+---
+
+## 二 B、v1.3.3 本轮完成（第二个站点复测暴露的 4 个缺陷）
 
 第二个站点是**传统 jQuery 多页应用**（非 SPA）。结论先说清楚：
 v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 拦截器 / webpack chunk），
@@ -39,7 +128,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 因为跳转成功不等于目标可用；但 Location 会完整写进报告——本例里它泄露了内网端口 `:1080`。
 
 ---
-## 二 A、v1.3.2 本轮完成（复测暴露的 5 个缺陷 + 3 个次生缺陷）
+## 二 C、v1.3.2 本轮完成（复测暴露的 5 个缺陷 + 3 个次生缺陷）
 
 来源 `RotorGoddess-output-combined/10.28.0.23/TOOL-DEFECTS-10.28.0.23.md`（站点记录，不在本仓库）：
 拿一份已人工分析透的站点当基准，反向验证工具本身。
@@ -59,7 +148,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 复测（同一目标 v1.3.1 → v1.3.2）：接口 93→259、候选已验证 1→40、POST 已验证 0→39、请求 405→440。
 `106 passed, 1 skipped`。
 
-## 二、v1.3.1 本轮完成（11 条待办 + 3 条审计项）
+## 三、v1.3.1 本轮完成（11 条待办 + 3 条审计项）
 
 | 编号 | 项 | 实现要点 | 验收 |
 |---|---|---|---|
@@ -97,7 +186,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 
 ---
 
-## 三、历史已完成（索引，详情见 `CHANGELOG.md`）
+## 四、历史已完成（索引，详情见 `CHANGELOG.md`）
 
 | 问题 | 修复版本 | 关键实现 |
 |---|---|---|
@@ -116,7 +205,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 
 ---
 
-## 四、发版后需真实环境复核（动作，不是代码待办）
+## 五、发版后需真实环境复核（动作，不是代码待办）
 
 | 项 | 怎么做 |
 |---|---|
@@ -127,7 +216,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 
 ---
 
-## 五、明确不做（避免以后被重复当 bug 提）
+## 六、明确不做（避免以后被重复当 bug 提）
 
 | 做法 | 决定 | 理由 |
 |---|---|---|
@@ -144,7 +233,7 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 
 ---
 
-## 六、维护规则
+## 七、维护规则
 
 1. **只有本文件维护待办**。其它文档出现「待处理 / 待办 / TODO」应改为指向本文件。
 2. 状态变化时**改这一格**，不要新开文档。

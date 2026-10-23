@@ -151,7 +151,7 @@ wheel 内置：
 ## 开发
 
 ```bash
-pytest                    # 107 个用例（v1.3.2，106 passed + 1 skipped）
+pytest                    # 346 个用例（v1.3.6，345 passed + 1 skipped）
 rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
@@ -177,11 +177,11 @@ pip wheel . -w distN --no-deps
 
 # 4. 提交 + 打 tag
 git add -A && git commit -m "..."
-git tag -a v1.3.2 -m "..."
+git tag -a v1.3.4 -m "..."
 git push origin master --tags
 
 # 5. 发布（wheel 作为 Release 附件）
-gh release create v1.3.2 distN/*.whl --title "rotor-goddess: v1.3.2" --notes-file /tmp/rel.md
+gh release create v1.3.4 distN/*.whl --title "rotor-goddess: v1.3.4" --notes-file /tmp/rel.md
 
 # 6. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
 git rm -r distN-1

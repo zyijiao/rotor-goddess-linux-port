@@ -5,7 +5,11 @@ from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .extractors import (
+    NOISE_EXT,
+    NOISE_PREFIX,
     amd_noise_spans,
+    NON_API_ROOT_SEGMENTS,
+    extract_env_base_urls,
     extract_interceptor_prefixes,
     extract_mount_declarations,
     extract_object_member_paths,
@@ -32,6 +36,23 @@ SENSITIVE_PATHS = [
     "/debug/", "/debug/default/view", "/dev/", "/config.json", "/config.yml",
     "/config.yaml", "/api/", "/api/v1/", "/api/v2/", "/druid/index.html",
     "/druid/websession.html",
+    # RG-BUG-015：按中间件分组补齐。之前只有 Tomcat 的 /manager/html，
+    # 碰到 JBoss 靶站（8081）整组都没探过，等于对这类目标盲扫。
+    # --- JBoss / WildFly ---
+    "/jmx-console/", "/jmx-console/HtmlAdaptor", "/web-console/", "/admin-console/",
+    "/invoker/JMXInvokerServlet", "/invoker/EJBInvokerServlet", "/status",
+    # --- WebLogic / WebSphere ---
+    "/console/login/LoginForm.jsp", "/wls-wsat/CoordinatorPortType",
+    "/ibm/console", "/ibm/console/logon.jsp",
+    # --- Jenkins / GitLab / SonarQube ---
+    "/script", "/manage", "/api/json", "/sonar/", "/api/system/status",
+    # --- Apache / Nginx / 目录索引 ---
+    "/icons/", "/manual/", "/cgi-bin/", "/server-info", "/nginx_status",
+    # --- 通用容器上下文 ---
+    # 注意：**不要**在这里列举业务上下文名（/xxx/ 这类）。
+    # 上下文路径由 scanner._context_path_candidates() 从目标自身的域名标签推导，
+    # 推导出来的才是这个站点的，硬编码进来的只是上一个站点的记忆。
+    "/app/", "/portal/", "/web/", "/ROOT/", "/manager/",
 ]
 
 BACKUP_EXTS = [".bak", ".old", ".orig", ".save", ".swp", "~", ".backup", ".tmp", ".disabled"]
@@ -55,11 +76,10 @@ ALT_EXT_MAP = {
     ".xml": [".json", ".csv", ".yaml", ".yml"],
 }
 
-NOISE_EXT = (
-    ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
-    ".woff", ".woff2", ".ttf", ".eot", ".swf", ".mp4", ".webm", ".mp3",
-)
-NOISE_PREFIX = ("/static/", "/dist/", "/assets/", "/public/", "/build/")
+# RG-BUG-017：sourcemap 的 sourcesContent 会被当作 JS 扫一遍，里面的
+# `./App.vue`、`src/api/geo.ts` 这类**源码文件相对路径**会被解析成
+# `https://host/js/App.vue` 并进入接口清单（audit.zsins.com 实测 595/1101）。
+# 源码后缀与静态资源一样，都不是接口。
 APP_ASSET_SEGMENTS = {
     "assets", "build", "chunk", "chunks", "css", "dist", "js", "javascript",
     "public", "resource", "resources", "static",
@@ -256,9 +276,74 @@ BACKEND_ENDPOINT_SUFFIX_RE = re.compile(
     r"(?:\.(?:action|do|json|noauth)|/(?:query|search|list|detail|create|update|delete|upload|download))$",
     re.IGNORECASE,
 )
+# RG-BUG-015：敏感路径按中间件分组。分组本身只用于**排序时轮转**——
+# 静态清单是有限的、人工维护的，不存在"无限膨胀"问题；真正的风险是
+# 按字母序探测时前面的通用路径把预算吃光（实测 JBoss 那组一条都没探到）。
+# 组序 = 出事严重度：能直接接管服务的排最前。
+SENSITIVE_PATH_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("jboss", ("/jmx-console", "/web-console", "/admin-console", "/invoker/", "/status")),
+    ("weblogic", ("/console/login/", "/wls-wsat/", "/ibm/console")),
+    ("ci", ("/script", "/manage", "/api/json", "/sonar/", "/api/system/status")),
+    ("vcs-config", ("/.env", "/.git", "/.svn", "/.hg", "/config.json", "/config.y", "/crossdomain.xml")),
+    ("java-meta", ("/WEB-INF/", "/META-INF/")),
+    ("api-doc", ("/actuator", "/swagger", "/api-docs", "/v3/api-docs", "/v2/api-docs", "/graphql", "/druid/", "/api/")),
+    ("dump", ("/backup", "/dump.sql", "/logs/", "/log/", "/error.log")),
+    ("debug-shell", ("/phpinfo", "/info.php", "/test.php", "/server-status", "/server-info", "/nginx_status", "/debug", "/dev/")),
+    ("cms", ("/wp-", "/administrator/", "/manager/html", "/console")),
+    ("server-misc", ("/robots.txt", "/sitemap", "/favicon.ico", "/security.txt",
+                     "/icons/", "/manual/", "/cgi-bin/", "/clientaccesspolicy.xml")),
+)
+
+
+def sensitive_path_group(path: str) -> int:
+    """给敏感路径定组号；未识别的一律进最后一组（不与已知中间件抢预算）。"""
+    return sensitive_path_rank(path)[0]
+
+
+def sensitive_path_rank(path: str) -> tuple[int, int]:
+    """(组号, 组内序号)。组内序号取该前缀在组定义里的位置——我按出事严重度排过，
+    `/jmx-console` 就在 jboss 组的第一位。组内不再按字母序，否则
+    `/admin-console` 会排在 `/jmx-console` 前面把预算占掉。
+    """
+    lowered = path.lower()
+    for group_index, (_name, prefixes) in enumerate(SENSITIVE_PATH_GROUPS):
+        for prefix_index, prefix in enumerate(prefixes):
+            if lowered.startswith(prefix) or prefix in lowered:
+                return group_index, prefix_index
+    return len(SENSITIVE_PATH_GROUPS), 0
+
+
+def interleave_sensitive(
+    entries: list[tuple[int, str]],
+    head_groups: int = 2,
+) -> list[tuple[int, str]]:
+    """把 (组号, 路径) 按组轮转排开，让每组都先摸到，避免一组吃光预算。
+
+    前 ``head_groups`` 组（jboss / weblogic —— 直接接管服务的那两类）
+    **整组排完**再进入轮转：它们各自只有 4~7 条，代价很小；
+    而轮转 4 轮也未必能覆盖一组 7 条，会漏掉 `/invoker/JMXInvokerServlet` 这类关键项。
+
+    同组内保持原有顺序（调用方已按严重度排过）。
+    """
+    buckets: dict[int, list[tuple[int, str]]] = {}
+    for group, path in entries:
+        buckets.setdefault(group, []).append((group, path))
+    ordered: list[tuple[int, str]] = []
+    head = sorted(group for group in buckets if group < head_groups)
+    for group in head:
+        ordered.extend(buckets.pop(group))
+    while any(buckets.values()):
+        for group in sorted(buckets):
+            if buckets[group]:
+                ordered.append(buckets[group].pop(0))
+    return ordered
+
+
 PROBE_KIND_FALLBACK_LIMITS = {
     "standalone_variant": 20,
-    "standalone_sensitive": 15,
+    # 静态路径已按中间件分组，探测时组间轮转、组内按严重度排序。
+    # 42 ≈ 10 组 × 4 轮，保证 jboss 这种一组 7 条也能被整组摸到
+    "standalone_sensitive": 42,
     "standalone_route": 25,
     "standalone_generic": 20,
     "contextual_endpoint": 40,
@@ -283,6 +368,8 @@ PROBE_KIND_PRIORITY = {
     "direct_endpoint": 5,
     "contextual_endpoint": 6,
     "standalone_sitemap": 7,
+    # RG-BUG-015：入口 404 时猜出来的应用上下文路径，证据强度接近 robots
+    "standalone_context_path": 7,
     "standalone_robots": 8,
     "standalone_api_prefix": 9,
     "standalone_app_mount": 9,
@@ -528,6 +615,20 @@ def extract_path_evidence(text: str, source_url: str) -> list[PathEvidence]:
         if match.group("path") is not None and position >= 0:
             linked_prefixes[position] = f"client:{client.lower()}"
         client_bases.append((raw, client.lower(), position))
+    # RG-COMPOSE-005：构建期 env 配置里的 API 基址（Vue CLI / DefinePlugin 形态）。
+    # 只收"能落成同源路径前缀"的：跨域基址（如文件服务器）路径会归一成 "/" 而被跳过，
+    # 绝对 URL 还要求 host 与来源脚本同源，避免把别的主机的 /api 套到本机路径上。
+    source_host = (urlsplit(source_url).hostname or "").lower()
+    for key, raw_url in extract_env_base_urls(text):
+        base_path = normalize_fragment(raw_url)
+        if not base_path or base_path == "/":
+            continue
+        if "://" in raw_url or raw_url.startswith("//"):
+            target = raw_url if "://" in raw_url else "http:" + raw_url
+            host = (urlsplit(target).hostname or "").lower()
+            if host and source_host and host != source_host:
+                continue
+        client_bases.append((raw_url, f"env:{key}", -1))
     # RG-NOISE-005：AMD 模块名（define/require 依赖）不是业务路径
     noise_spans = amd_noise_spans(text)
     noise_source = is_i18n_source(source_url)
@@ -841,6 +942,79 @@ def _linked_api_parts(prefix: PathEvidence, endpoint: PathEvidence) -> bool:
     return abs(prefix.position - endpoint.position) <= 5000
 
 
+def should_apply_env_prefix(path: str, env_prefix: str) -> bool:
+    """该路径是否应该拼上 API 基址。
+
+    两道闸：**已有前缀的不重复拼**；**提取噪声不拼**。
+    后者是必须的 —— `Accept: application/XML/HTML` 会提出 `/XML/HTML`，
+    UA 串会提出 `/Chrome/66`，一律套前缀会让报告里塞满 `/api/XML/HTML`
+    这种根本不存在的地址（audit.zsins.com 实测翻车过）。
+    """
+    if not env_prefix or not path or path == "/":
+        return False
+    if path.startswith(env_prefix + "/") or path == env_prefix:
+        return False
+    # 一级目录是静态资源/开发期 mock 时不是接口。提取器会把 sourcemap 里的
+    # `js/modules/.../XxxTable` 当业务路径，套上 /api 后变成 `/api/js/modules/...`、
+    # `/api/dist`、`/api/icons/` —— 401 也照返，看着像接口其实不是（实测）。
+    root_segment = path.strip("/").split("/", 1)[0].lower()
+    if root_segment in NON_API_ROOT_SEGMENTS:
+        return False
+    for segment in (part for part in path.split("/") if part):
+        if segment.isdigit() or segment.isupper():
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9_.\-{}]+", segment):
+            return False
+    return True
+
+
+def _env_composable_path(item: PathEvidence, env_prefix: str) -> bool:
+    """该条路径值不值得"env 基址 + 路径"去探测。
+
+    只收 `api_endpoint`（确实交给 HTTP 客户端调用的路径），并挡掉提取噪声：
+    `Accept: application/XML/HTML` 里的 `/XML/HTML`、UA 串里的 `/Chrome/66`
+    这类"看着像路径"的普通字符串。它们按字母序排在前面，会把真正的接口
+    挤出候选预算（audit.zsins.com 实测：前 60 个全是这类垃圾）。
+    """
+    if item.source_kind != "api_endpoint" or _path_depth(item.path) < 2:
+        return False
+    if item.path.startswith(env_prefix + "/"):
+        return False
+    for segment in (part for part in item.path.split("/") if part):
+        if segment.isdigit() or segment.isupper():
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9_.\-{}]+", segment):
+            return False
+    return True
+
+
+def detect_env_api_prefix(evidence: list[PathEvidence]) -> str:
+    """返回构建期 env 配置里**唯一**的 API 路径前缀，否则返回空串。
+
+    多个不同基址时不做任何回填 —— 无法判断某条相对路径属于哪个基址，
+    与其猜错位置，不如保持原样（使用者至少能看到"这是相对路径"）。
+    """
+    prefixes = {
+        item.path.rstrip("/")
+        for item in evidence
+        if item.source_kind == "client_base"
+        and item.relation_id.startswith("client:env:")
+        and item.path.rstrip("/")
+    }
+    if not prefixes:
+        return ""
+    # 嵌套前缀去重：Vue CLI 应用常同时声明 `/api`、`/api/cas`、`/api/onlinePreview`，
+    # 后两者是前者下的专用通道，不是并列基址。只保留**最短的**那几个，
+    # 否则"基址唯一"永远不成立，回填永远不生效（audit.zsins.com 实测）。
+    ordered = sorted(prefixes, key=len)
+    roots = [
+        prefix
+        for prefix in ordered
+        if not any(prefix.startswith(other + "/") for other in ordered if other != prefix)
+    ]
+    return roots[0] if len(roots) == 1 else ""
+
+
 def generate_discovery_candidates(
     evidence: list[PathEvidence],
     base_url: str,
@@ -873,6 +1047,7 @@ def generate_discovery_candidates(
         if previous is None or normalized.confidence > previous.confidence:
             unique[key] = normalized
     items = sorted(unique.values(), key=lambda item: (-item.confidence, item.path))
+
     candidates: dict[str, DiscoveryCandidate] = {}
 
     def add(
@@ -925,6 +1100,9 @@ def generate_discovery_candidates(
         if item.source_kind == "api_endpoint":
             return (400 if item.provenance == "runtime" else 300) + item.confidence
         if item.source_kind in {"robots", "sitemap"}:
+            return 250 + item.confidence
+        if item.source_kind == "context_path":
+            # 入口 404 时上下文路径是唯一的破局点，给到 sitemap 同级
             return 250 + item.confidence
         if item.source_kind == "route":
             return 150 + item.confidence
@@ -1046,6 +1224,13 @@ def generate_discovery_candidates(
     interceptor_prefixes: dict[str, list[PathEvidence]] = {}
     for item in items:
         if item.source_kind == "client_base":
+            # RG-COMPOSE-005：env 基址**不参与**同 bundle 组合。
+            # 它是全局构建常量，作用范围是整个应用而不是所在 bundle；
+            # 放进这里会把 vendor 包里的路径和它乱拼，挤占候选预算
+            # （audit.zsins.com 实测：候选被组合项占满，已探测从 120 掉到 30）。
+            # env 基址只用于 `detect_env_api_prefix()` 的路径回填。
+            if item.relation_id.startswith("client:env:"):
+                continue
             client_bases.setdefault(item.source_url, []).append(item)
         elif item.source_kind == "interceptor_prefix":
             interceptor_prefixes.setdefault(item.source_url, []).append(item)

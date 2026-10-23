@@ -25,14 +25,21 @@ from .discovery import (
     PROBE_KIND_PRIORITY,
     SENSITIVE_PATHS,
     expand_path_variants,
+    interleave_sensitive,
+    sensitive_path_rank,
     external_api_links,
     extract_path_evidence,
     fetch_robots_paths,
     fetch_sitemap_paths,
+    detect_env_api_prefix,
+    should_apply_env_prefix,
     generate_discovery_candidates,
     normalize_fragment,
 )
 from .extractors import (
+    NOISE_EXT,
+    NOISE_PREFIX,
+    NON_API_ROOT_SEGMENTS,
     extract_from_html,
     extract_from_script,
     extract_javascript_references,
@@ -40,6 +47,7 @@ from .extractors import (
     is_javascript,
     normalize_url, is_vendor_source,
 )
+from . import __version__
 from .models import (
     DiscoveryCandidate,
     DynamicObservation,
@@ -52,11 +60,63 @@ from .models import (
     RuntimeRoute,
     ScanReport,
 )
+from .soap import (
+    MAX_SOAP_ROOTS,
+    build_findings as soap_build_findings,
+    looks_like_wsdl,
+    parse_wsdl,
+    service_names_from_listing,
+    soap_root_candidates,
+    wsdl_candidates,
+    wsdl_urls_from_listing,
+)
 from .threats import detect_waf, fingerprint, match_threats
 
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_PROBE_BYTES = 128 * 1024
+# RG-BUG-010：无 charset 声明时的候选编码。gb18030 是 GBK/GB2312 的超集，先用它；
+# 顺序有讲究——utf-8 严格可解就早退，否则按 _text_quality 打分取胜者。
+GUESS_ENCODINGS = ("gb18030", "big5", "shift_jis", "euc-kr", "cp1252")
+HAN_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+KANA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+HANGUL_CHAR_RE = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+# 私用区：GBK/GB18030 解 UTF-8 字节流时的高频产物，出现即为解错
+PRIVATE_USE_RE = re.compile(r"[\ue000-\uf8ff]")
+
+# RG-BUG-014：认证墙特征
+AUTH_PASSWORD_INPUT_RE = re.compile(r"(?i)<input\b[^>]*type\s*=\s*[\"']?password")
+AUTH_FORM_RE = re.compile(r"(?i)<form\b")
+AUTH_USER_FIELD_RE = re.compile(
+    r"(?i)name\s*=\s*[\"']?(?:user(?:name|id|_id|_name|account)?|loginn?ame|login|account|email|mobile|phone|uid|empcode)"
+    r"[\"'\s>/]"
+)
+AUTH_TITLE_RE = re.compile(r"(?i)登录|登陆|\blogin\b|\blogon\b|sign\s*in|\bsso\b")
+
+# RG-BUG-015：上下文路径种子停用词（通用后缀/顶级域/无意义段）
+CONTEXT_PATH_STOPWORDS = frozenset(
+    {
+        "www", "com", "cn", "net", "org", "edu", "gov", "io", "co",
+        "http", "https", "localhost", "index", "default", "root", "webapp",
+        "html", "htm", "jsp", "do", "action", "php", "aspx",
+    }
+)
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# latin-1/cp1252 解 GBK 中文的典型产物：大量 À-ÿ 区间的连串"重音字母"
+MOJIBAKE_HINT_RE = re.compile(r"[\u00c0-\u00ff][\u0080-\u00bf\u00c0-\u00ff]{2,}")
+_ENCODING_ALIASES = {
+    "gbk": "gb18030",
+    "gb2312": "gb18030",
+    "gb_2312-80": "gb18030",
+    "x-gbk": "gb18030",
+    "utf8": "utf-8",
+}
+
+
+def _encoding_alias(declared: str) -> str:
+    return _ENCODING_ALIASES.get(declared.strip().lower(), declared)
+
+
 MAX_REQUEST_RETRIES = 2
 MAX_DYNAMIC_SCRIPT_BYTES = 8 * 1024 * 1024
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
@@ -65,11 +125,6 @@ CACHE_BUSTER_RE = re.compile(r"(?i)[?&](?:s_cache|_t|v|timestamp|ver|rand|rnd|t|
 # 值刻意小：这一轮是查漏，不是第二轮全量扫描。
 LATE_DISCOVERY_MAX_CANDIDATES = 120
 LATE_DISCOVERY_MAX_PROBES = 40
-NOISE_EXT = (
-    ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
-    ".woff", ".woff2", ".ttf", ".eot", ".swf", ".mp4", ".webm", ".mp3",
-)
-NOISE_PREFIX = ("/static/", "/dist/", "/assets/", "/public/", "/build/")
 
 VUE_ROUTE_SNAPSHOT_SCRIPT = r"""
 () => {
@@ -187,6 +242,12 @@ class ProbeResult:
     attempts: int = 0
     redirect: str = ""
     redirected: bool = False
+    # RG-BUG-014：该响应是"认证墙"（登录页）而不是真实内容。
+    # 与"壳页/兜底页"的区别：不存在路径返 404，存在路径返登录页。
+    auth_wall: bool = False
+    # 跟随重定向时丢掉的跳转链（如 `302 → /<app>/login.jsp`）。
+    # 认证墙的证据强度主要来自这里：首跳 302 而最终 200 登录页。
+    redirect_chain: str = ""
 
 
 def _strip_cache_buster(url: str) -> str:
@@ -269,7 +330,35 @@ class Scanner:
         return min(base, 20)
 
     @staticmethod
-    def _decode_body(raw: bytes, response: requests.Response) -> str:
+    def _text_quality(text: str) -> int:
+        """给一次解码结果打分，用于在"都没有声明 charset"时挑最像话的那个。
+
+        RG-BUG-010：latin-1 能解**任意**字节，所以"解码不抛异常"根本不是判据——
+        中文站点会被整片解成 `ÇëÌîÐ´ÐÂÃÜÂë`，下游把 UI 文案当成高熵密钥报 high，
+        中文菜单名/参数名也全丢了。这里按"像不像正常文本"打分：
+        CJK 字符加分、替换符/控制字符重罚。
+        """
+        if not text:
+            return 0
+        han = len(HAN_CHAR_RE.findall(text))
+        kana = len(KANA_CHAR_RE.findall(text))
+        hangul = len(HANGUL_CHAR_RE.findall(text))
+        cjk = han + kana + hangul
+        replacement = text.count("\ufffd")
+        control = len(CONTROL_CHAR_RE.findall(text))
+        mojibake = len(MOJIBAKE_HINT_RE.findall(text))
+        private = len(PRIVATE_USE_RE.findall(text))
+        score = cjk * 3 - replacement * 30 - control * 8 - mojibake - private * 30
+        # 韩汉混排：真实页面几乎不会这样，这是 GBK 被 cp949/euc-kr 解错的典型产物
+        if hangul and han:
+            score -= 20 * min(hangul, han)
+        # 日文里假名是标志物：真实日文被当成纯汉字解出来时假名数为 0，说明解错了
+        if kana:
+            score += 6 * kana
+        return score
+
+    @classmethod
+    def _decode_body(cls, raw: bytes, response: requests.Response) -> str:
         if not raw:
             return ""
         content_type = response.headers.get("content-type", "")
@@ -279,34 +368,61 @@ class Scanner:
             raw[:8192],
             re.IGNORECASE,
         )
-        encodings: list[str] = []
+        # 1) 站点自己声明了编码 —— 直接信，不猜
+        for declared in (
+            explicit.group(1) if explicit else "",
+            meta.group(1).decode("ascii", errors="ignore") if meta else "",
+        ):
+            if not declared:
+                continue
+            for candidate in (declared, _encoding_alias(declared)):
+                try:
+                    return raw.decode(candidate)
+                except (LookupError, UnicodeDecodeError):
+                    continue
         if raw.startswith(b"\xef\xbb\xbf"):
-            encodings.append("utf-8-sig")
+            try:
+                return raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
+        # 2) 没有声明 —— 严格 UTF-8 可解就是权威证据，直接采信。
+        #    注意不能"按字符数打分"就完事：一段 UTF-8 中文如果被 GBK 解，
+        #    字符数会凭空变多（3 字节/字 → 2 字节/字），打分反而更高。
         try:
-            raw.decode("utf-8")
-            encodings.append("utf-8")
+            return raw.decode("utf-8")
         except UnicodeDecodeError:
             pass
-        if explicit:
-            encodings.append(explicit.group(1))
-        if meta:
-            encodings.append(meta.group(1).decode("ascii", errors="ignore"))
-        if response.encoding:
-            encodings.append(response.encoding)
-        seen: set[str] = set()
-        for encoding in encodings:
-            key = encoding.lower()
-            if not key or key in seen:
-                continue
-            seen.add(key)
+        # 3) 非 UTF-8 的遗留编码：逐个解一遍，按"像不像正常文本"打分取胜者
+        best_text = ""
+        best_score: int | None = None
+        for encoding in GUESS_ENCODINGS:
             try:
-                return raw.decode(encoding)
+                candidate_text = raw.decode(encoding)
             except (LookupError, UnicodeDecodeError):
                 continue
+            score = cls._text_quality(candidate_text)
+            if best_score is None or score > best_score:
+                best_text, best_score = candidate_text, score
+        if best_text:
+            return best_text
         return raw.decode("utf-8", errors="replace")
 
-    @staticmethod
-    def _probe_signatures(text: str, content_type: str) -> tuple[str, str, str, bool]:
+    @classmethod
+    def _looks_like_auth_page(cls, text: str, title: str) -> bool:
+        """判断这段 HTML 是不是登录/认证页（RG-BUG-014）。
+
+        只认两个硬特征：口令输入框，或（表单 + 账号类字段名）。
+        标题里出现"登录/login"只作为辅助，单独不足以判定——
+        很多页面的导航里就有"登录"两个字。
+        """
+        if AUTH_PASSWORD_INPUT_RE.search(text):
+            return True
+        if AUTH_FORM_RE.search(text) and AUTH_USER_FIELD_RE.search(text):
+            return True
+        return bool(AUTH_TITLE_RE.search(title or "")) and bool(AUTH_FORM_RE.search(text))
+
+    @classmethod
+    def _probe_signatures(cls, text: str, content_type: str) -> tuple[str, str, str, bool, bool]:
         is_html = "html" in content_type.lower() or "<html" in text[:2000].lower()
         normalized = re.sub(r"rotor-not-found-[0-9a-f]+", "ROTORTOKEN", text, flags=re.IGNORECASE)
         normalized = re.sub(
@@ -318,7 +434,7 @@ class Scanner:
         normalized = re.sub(r"\s+", " ", normalized).strip()
         normalized_digest = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
         if not is_html:
-            return normalized_digest, "", "", False
+            return normalized_digest, "", "", False, False
         title, _ = extract_from_html(text, "https://baseline.invalid/")
         markers = re.findall(
             r"<(?:script|link)\b[^>]*(?:src|href)\s*=\s*[\"']([^\"']+)[\"']",
@@ -326,7 +442,7 @@ class Scanner:
             flags=re.IGNORECASE,
         )
         marker_digest = hashlib.sha256("\n".join(sorted(markers)).encode()).hexdigest()
-        return normalized_digest, marker_digest, title, True
+        return normalized_digest, marker_digest, title, True, cls._looks_like_auth_page(text, title)
 
     def _numeric_filter(self, key: str) -> set[int]:
         values: set[int] = set()
@@ -731,13 +847,19 @@ class Scanner:
                 digest = hashlib.sha256(raw).hexdigest()
                 content_type = response.headers.get("content-type", "")
                 text = self._decode_body(raw, response)
-                normalized_digest, marker_digest, title, is_html = self._probe_signatures(
+                normalized_digest, marker_digest, title, is_html, auth_wall = self._probe_signatures(
                     text,
                     content_type,
                 )
                 redirect = ""
                 if 300 <= response.status_code < 400:
                     redirect = response.headers.get("location", "") or ""
+                # requests 默认跟随跳转，302→登录页 的情形最终只剩 200，
+                # 跳转链才是"路径存在且要求认证"的硬证据，别丢。
+                redirect_chain = " → ".join(
+                    f"{hop.status_code} {hop.headers.get('location', '') or hop.url}"
+                    for hop in (getattr(response, "history", None) or [])
+                )
                 return ProbeResult(
                     status=response.status_code,
                     final_url=response.url,
@@ -751,6 +873,8 @@ class Scanner:
                     attempts=attempts,
                     redirect=redirect,
                     redirected=bool(redirect),
+                    auth_wall=auth_wall,
+                    redirect_chain=redirect_chain,
                 )
         except requests.RequestException as exc:
             return ProbeResult(error=f"{type(exc).__name__}: {exc}", attempts=attempts)
@@ -836,6 +960,13 @@ class Scanner:
         candidate.content_type = result.content_type
         candidate.error = result.error
         candidate.redirect = getattr(result, "redirect", "")
+        # RG-BUG-016 修正：这里只算「响应体像不像登录页」，**不能**直接当认证墙。
+        # 实测反例：某多页 JSP 站点的 404 页头部就挂了一个登录弹窗，全站同款，
+        # 若在这里打标，一百多条 404 全被标成「需认证」。
+        # 真正的认证墙必须由下面的 uniform 判定确认（共享摘要 ≠ 基线摘要）。
+        looks_auth = bool(getattr(result, "auth_wall", False)) and (
+            result.status is not None and result.status < 400
+        )
         if method == "POST":
             candidate.error = candidate.error or ""
         # RG-DISC-009：探测失败必须写明原因，不能留空
@@ -907,14 +1038,35 @@ class Scanner:
             origin = (urlsplit(candidate.url).hostname or "").lower()
             with self._uniform_lock:
                 bucket = self._uniform_seen.setdefault((origin, digest), [])
-                bucket.append(candidate)
+                bucket.append((candidate, looks_auth))
                 if len(bucket) >= 3:
-                    for prev in bucket:
-                        prev.uniform = True
-                        prev.accepted = False
-                        prev.error = (
-                            f"uniform response: {len(bucket)} 个路径返回相同响应体（壳页/fallback）"
-                        )
+                    # RG-BUG-014：「多个路径返回同一页」有两种完全不同的成因，
+                    # 以前一律当壳页丢掉，把认证墙后面那批真接口一起埋了。
+                    #   壳页/兜底页：不存在路径也返同一页 → 基线摘要相同
+                    #   认证墙    ：不存在路径返 404、存在路径返登录页 → 基线摘要不同
+                    # 基线就是 `_not_found_url(scope)` 的结果，判据一直躺在手里。
+                    baseline_digests = {baseline.digest, baseline.normalized_digest} - {""}
+                    catch_all = digest in baseline_digests
+                    same_page = bucket[0][1]  # 同摘要 ⇒ 同一页面，标志必然一致
+                    if not catch_all and same_page:
+                        for prev, _looks in bucket:
+                            prev.uniform = False
+                            prev.accepted = True
+                            prev.auth_walled = True
+                            hop = getattr(result, "redirect_chain", "")
+                            prev.error = (
+                                f"auth-walled: 路径存在，未认证返回登录页"
+                                f"{f'（{hop}）' if hop else ''}"
+                                "（不存在路径返 404，故不可能是兜底页）"
+                            )
+                    else:
+                        for prev, _looks in bucket:
+                            prev.uniform = True
+                            prev.accepted = False
+                            prev.auth_walled = False
+                            prev.error = (
+                                f"uniform response: {len(bucket)} 个路径返回相同响应体（壳页/fallback）"
+                            )
         return candidate
 
     @staticmethod
@@ -1248,6 +1400,61 @@ class Scanner:
             browser.close()
         return DynamicSnapshot(list(observations.values()), routes)
 
+    # 上下文路径变体：只取"目录本身 + 三种容器默认首页"，不做字典爆破
+    CONTEXT_PATH_SUFFIXES = ("/", "/index.jsp", "/login.jsp", "/index.do")
+    CONTEXT_PATH_MAX_SEEDS = 6
+
+    @staticmethod
+    def _context_path_seeds(base_url: str, root_host: str) -> list[str]:
+        """从目标自身信息推候选上下文名（RG-BUG-015）。
+
+        只用三处**本来就在手里**的东西，不引入任何字典：
+          1. 域名标签（`hr.example.com` → `hr`）——Java 应用常按主机角色命名
+          2. 入口路径首段（`/templates/index/x.jsp` → `templates`）
+          3. 入口页标题里的 ASCII 词（中文标题一般提取不到，属正常）
+        通用后缀/顶级域不算种子，避免把 `www`/`com` 当上下文去打。
+        """
+        seeds: list[str] = []
+        seen: set[str] = set()
+
+        def push(value: str) -> None:
+            token = value.strip().lower()
+            if (
+                not token
+                or token in seen
+                or token in CONTEXT_PATH_STOPWORDS
+                or len(token) > 24
+                or not token.isascii()
+            ):
+                return
+            seen.add(token)
+            seeds.append(token)
+
+        for label in (root_host or "").split("."):
+            push(label)
+        entry = (urlsplit(base_url).path or "").split("/")
+        for segment in entry[:2]:
+            push(segment)
+        return seeds[: Scanner.CONTEXT_PATH_MAX_SEEDS]
+
+    def _context_path_candidates(
+        self,
+        report: ScanReport,
+        base_url: str,
+        root_host: str,
+    ) -> list[str]:
+        # 入口正常就别猜了——上下文路径探测只在"整站 404"时才有意义
+        if any(
+            page.status is not None and page.status < 400 and not page.error
+            for page in report.pages
+        ):
+            return []
+        results: list[str] = []
+        for seed in self._context_path_seeds(base_url, root_host):
+            for suffix in self.CONTEXT_PATH_SUFFIXES:
+                results.append(f"/{seed}{suffix}")
+        return results
+
     def _discover(
         self,
         base_url: str,
@@ -1293,6 +1500,21 @@ class Scanner:
                 evidence.append(PathEvidence(raw, path, "sitemap", base_url, "", 90))
         for raw in SENSITIVE_PATHS:
             evidence.append(PathEvidence(raw, raw, "sensitive", base_url, "", 25))
+        # RG-BUG-015：入口 404 且是 Java 容器时，应用多半挂在上下文路径下，
+        # 只探固定清单会 0 产出（Tomcat 根 404 是常态，不是"目标没东西"）。
+        for raw in self._context_path_candidates(report, base_url, root_host):
+            evidence.append(PathEvidence(raw, raw, "context_path", base_url, "", 70))
+
+        # RG-COMPOSE-005：把构建期 API 基址回填进接口清单。
+        # 业务代码 `get("/sys/user/list")` 实际请求的是 `<baseURL>/sys/user/list`，
+        # 只报相对路径的话使用者点开永远是 SPA 首页（audit.zsins.com 实测）。
+        # 改写只针对通过 should_apply_env_prefix() 的路径，噪声路径原样保留。
+        # 只记录基址；**改写放到流水线最后一步**（见 _apply_env_base 调用处）。
+        # 提前改写会让"兜底页剔除"失效：探针是拿未加前缀的路径判的，
+        # 路径一变就匹配不上，SPA 首页壳路径会整体回流（实测 397 → 623）。
+        api_prefix = detect_env_api_prefix(evidence)
+        if api_prefix and api_prefix not in report.api_bases:
+            report.api_bases.append(api_prefix)
 
         variant_inputs = list(report.endpoints) + [page.final_url or page.url for page in report.pages]
         for raw in expand_path_variants(variant_inputs, base_url)[:200]:
@@ -1326,6 +1548,22 @@ class Scanner:
         queued_keys = {_url_identity(url) for url in queued}
         to_probe: list[DiscoveryCandidate] = []
         kind_probe_counts: dict[str, int] = {}
+        # RG-BUG-015：敏感路径按中间件分组轮转，避免字母序靠前的通用路径
+        # 把 standalone_sensitive 的小预算吃光（实测 JBoss 那组一条都没探到）。
+        sensitive_rank: dict[str, int] = {}
+        sensitive_raw = [
+            (
+                *sensitive_path_rank(item.components[0] if item.components else ""),
+                item.url,
+            )
+            for item in candidates
+            if item.candidate_kind == "standalone_sensitive"
+        ]
+        # 组内按"该前缀在组定义中的位置"排（我按出事严重度排过），不按字母序
+        sensitive_raw.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+        sensitive_entries = [(group, url) for group, _sub, url in sensitive_raw]
+        for rank, (_group, url) in enumerate(interleave_sensitive(sensitive_entries)):
+            sensitive_rank[url] = rank
         # RG-DISC-006：按证据等级分桶排序后再分配预算；分数只做桶内次序，
         # 避免 contextual/低值类型把 direct_endpoint 的预算吃光。
         probe_order = sorted(
@@ -1333,6 +1571,7 @@ class Scanner:
             key=lambda item: (
                 PROBE_KIND_PRIORITY.get(item.candidate_kind, DEFAULT_PROBE_PRIORITY),
                 -item.score,
+                sensitive_rank.get(item.url, 0),
                 item.url,
             ),
         )
@@ -1469,6 +1708,200 @@ class Scanner:
             summary_prefix="    [补充] ",
         )
 
+    def _probe_soap(self, report: ScanReport, base_url: str, root_host: str) -> None:
+        """发现 SOAP / WSDL 服务面（RG-SOAP-001）。
+
+        HTTP 扫描器只认 ``.do`` / ``.jsp`` / ``.action`` 这类后缀，``/services/*?wsdl``
+        这种端点到目前为止从来没被请求过 —— 而企业 Java 系统的 SOAP 同步接口
+        普遍不做鉴权，WSDL 直接给出 createUser / initSql / isExecuteSql 这类方法，
+        参数还直接拼进 SQL。这里按厂商默认路径有界地探一轮：
+
+        目录列举页 / 已知 ``/services/<name>`` -> 服务名集合 -> ``?wsdl`` -> 方法清单。
+        """
+        if not self.options.discover:
+            return
+        max_services = 12
+        fetched: set[str] = set()
+        service_names: set[str] = set()
+
+        def fetch_text(url: str) -> str:
+            if url in fetched:
+                return ""
+            fetched.add(url)
+            try:
+                page, body = self._fetch(url)
+            except Exception as exc:
+                report.errors.append(f"soap probe: {type(exc).__name__}: {exc}")
+                return ""
+            # 注意：XFire/Axis 的服务列表页常以 404 状态码返回正文
+            # （/services/ -> 404 + "Available Services:" 列表），
+            # 所以这里不能按状态码丢包，只挡传输层错误。
+            if page.error or page.status is None:
+                return ""
+            if not self._in_scope(page.final_url or url, root_host):
+                return ""
+            limit = MAX_PROBE_BYTES * 4
+            return body[:limit] if len(body) > limit else body
+
+        # 1) 已经见过的 /services/<name> 形态地址（JS/页面里出现过的）
+        seen_urls = list(report.endpoints) + list(report.discovered_urls)
+        for candidate in seen_urls:
+            try:
+                path = urlsplit(candidate).path.rstrip("/")
+            except ValueError:
+                continue
+            if "/services/" in path:
+                tail = path.rsplit("/services/", 1)[-1]
+                if re.fullmatch(r"[A-Za-z_][\w.\-]*", tail or ""):
+                    service_names.add(tail)
+
+        # 2) 厂商默认 SOAP 根路径有界试探：域名根 + 应用上下文下 两种形态都试
+        #    （RG-SOAP-003：只试域名根会漏掉 CXF 部署在 /<app>/webservice/ 的常态形态）
+        direct_wsdls: list[str] = []
+
+        def collect_listing(text: str, page_url: str) -> None:
+            """列举页上一旦出现 ?wsdl 链接就直接用，不再靠猜服务名拼路径。"""
+            for url in wsdl_urls_from_listing(text, page_url):
+                if url not in direct_wsdls and len(direct_wsdls) < max_services * 3:
+                    direct_wsdls.append(url)
+            service_names.update(service_names_from_listing(text, base_url))
+
+        for root in soap_root_candidates(base_url)[:MAX_SOAP_ROOTS]:
+            if len(direct_wsdls) >= max_services or len(service_names) >= max_services:
+                break
+            text = fetch_text(root)
+            if not text:
+                continue
+            if looks_like_wsdl(text):
+                # 根路径直接就是一个 WSDL
+                parsed = parse_wsdl(text, root)
+                if parsed.operations:
+                    report.endpoints.append(root)
+                    report.findings.extend(soap_build_findings(parsed))
+                    return
+                continue
+            collect_listing(text, root)
+
+        confirmed = 0
+        seen_parsed: set[str] = set()
+        # 语义去重：同一个服务可能被多条路径命中（列举页给的 //services/X、
+        # 兜底拼的 /services/X、应用上下文下的变体…），URL 不同但服务同一个。
+        # 按「命名空间 + 方法集合」判重，否则一个服务会被数好遍。
+        seen_services: set[tuple[str, tuple[str, ...]]] = set()
+
+        def confirm(wsdl_url: str, service_url: str = "") -> bool:
+            nonlocal confirmed
+            if wsdl_url in seen_parsed:
+                return False
+            seen_parsed.add(wsdl_url)
+            text = fetch_text(wsdl_url)
+            if not text or not looks_like_wsdl(text):
+                return False
+            parsed = parse_wsdl(text, service_url or wsdl_url)
+            if not parsed.operations:
+                return False
+            fingerprint = (parsed.namespace or "", tuple(sorted(parsed.operation_names)))
+            if fingerprint in seen_services:
+                return False
+            seen_services.add(fingerprint)
+            confirmed += 1
+            endpoint = service_url or wsdl_url
+            if endpoint not in report.endpoints:
+                report.endpoints.append(endpoint)
+            report.findings.extend(soap_build_findings(parsed))
+            return True
+
+        # 2b) 列举页给出的 WSDL 优先级最高（地址是页面自己说的，不用猜）
+        for wsdl_url in direct_wsdls[:max_services]:
+            confirm(wsdl_url)
+
+        # 3) 兜底：仍然按服务名拼常见路径（列举页没给链接时）
+        names = sorted(service_names)
+        if not names:
+            if confirmed:
+                print(f"[*] SOAP: 确认 {confirmed} 个未授权 WSDL 端点")
+            return
+        if len(names) > max_services:
+            print(f"[*] SOAP: 发现 {len(names)} 个服务，按上限只验证 {max_services} 个")
+        base_parts = urlsplit(base_url)
+        for name in names[:max_services]:
+            origin = f"{base_parts.scheme}://{base_parts.netloc}"
+            for service_url in (
+                f"{origin}/services/{name}",
+                f"{origin}/webservice/{name}",
+                f"{base_url.rstrip('/')}/services/{name}",
+                f"{base_url.rstrip('/')}/{name}",
+            ):
+                if confirm(f"{service_url}?wsdl", service_url):
+                    break
+        if confirmed:
+            print(f"[*] SOAP: 确认 {confirmed} 个未授权 WSDL 端点")
+
+    @staticmethod
+    def _is_noise_endpoint(url: str) -> bool:
+        """静态资源/语言包路径不是接口。
+
+        RG-BUG-019：站点根的一级目录（`/js/`、`/assets/`、`/mock/`…）里放的不是接口。
+        Vue/date-fns 的 locale 模块名会以 `/js/ar-sa`、`/js/en-gb` 形态被当成接口
+        提出来（audit.zsins.com 实测 40 条），数量上不惊人，但会把接口清单的
+        整体可信度拉低。只比较**第一段**，避免误杀 `/api/sys/upload/img` 这类合法路径。
+        """
+        path_lower = urlsplit(url).path.lower()
+        # 站点根 `/` 本身不是接口。`/mce_host` 这类 tinymce 内部标识
+        # 会被提取成 `https://mce_host/`，路径同样是 `/`，一并挡掉（RG-BUG-020）。
+        if not path_lower or path_lower == "/":
+            return True
+        if path_lower.endswith(NOISE_EXT) or any(
+            prefix in path_lower for prefix in NOISE_PREFIX
+        ):
+            return True
+        root_segment = path_lower.strip("/").split("/", 1)[0]
+        return root_segment in NON_API_ROOT_SEGMENTS
+
+    @staticmethod
+    def _apply_env_base(urls: list[str], prefix: str) -> list[str]:
+        """给接口清单补上 API 基址并去重（保持顺序）。"""
+        result: list[str] = []
+        seen: set[str] = set()
+        for url in urls:
+            parts = urlsplit(url)
+            path = parts.path or "/"
+            if should_apply_env_prefix(path, prefix):
+                url = urlunsplit(parts._replace(path=prefix + path))
+            if url not in seen:
+                seen.add(url)
+                result.append(url)
+        return result
+
+    @staticmethod
+    def _drop_catch_all_endpoints(report: ScanReport) -> list[str]:
+        """RG-BUG-018：剔除已探明是「兜底页/壳页」的路径。
+
+        探针阶段其实已经把这类路径判为 rejected（证据是「响应与 not-found 基线同摘要」），
+        但 `report.endpoints` 保存的是**提取清单**，探针结论并没有回写到里面，
+        于是报告的「接口 N」把兜底页一起算了进去。
+
+        audit.zsins.com 实测：120 个候选里 116 个命中 not-found 基线（SPA catch-all），
+        但 1101 个接口一个没少 —— 虚高一个数量级，用户看到的就是「接口数不可信」。
+
+        只剔除有**探针实证**的兜底页：
+          - `uniform` 为真（同摘要 ≥3 次，且与基线一致）
+          - 或 rejected 且 error 正是 "matches not-found baseline"
+        未探测过的路径、401/403（认证墙）、405（方法不允许）一律保留 —— 它们是真接口。
+        """
+        catch_all: set[str] = set()
+        for candidate in report.discovery_candidates:
+            if not candidate.probed:
+                continue
+            if candidate.uniform:
+                catch_all.add(_url_identity(candidate.url))
+                continue
+            if not candidate.accepted and (candidate.error or "").strip() == "matches not-found baseline":
+                catch_all.add(_url_identity(candidate.url))
+        if not catch_all:
+            return report.endpoints
+        return [url for url in report.endpoints if _url_identity(url) not in catch_all]
+
     @staticmethod
     def _filter_vendor_endpoints(report: ScanReport) -> list[str]:
         """第三方库 bundle 里的宽泛字符串只保留为证据，不进入接口清单。
@@ -1593,7 +2026,9 @@ class Scanner:
         if not normalized:
             raise ValueError(f"无法识别目标 URL: {target!r}")
         root_host = (urlsplit(normalized).hostname or "").lower()
-        report = ScanReport(target=normalized, started_utc=utc_now())
+        report = ScanReport(
+            target=normalized, started_utc=utc_now(), tool_version=__version__
+        )
         self._reset_stats()
         queue: list[tuple[str, int]] = [(normalized, 0)]
         queued = {normalized}
@@ -1718,6 +2153,8 @@ class Scanner:
                 self._supplement_discovery(
                     normalized, root_host, report, known_urls | visited
                 )
+                # RG-SOAP-001：SOAP/WSDL 是独立协议面，必须单独探（HTTP 后缀规则覆盖不到）
+                self._probe_soap(report, normalized, root_host)
 
         report.discovered_urls = sorted(visited | script_seen | set(report.discovered_urls))
         report.javascript_urls = sorted(set(report.javascript_urls))
@@ -1750,17 +2187,21 @@ class Scanner:
             report.request_stats = dict(self._stats)
         endpoint_urls: dict[str, str] = {}
         for url in report.endpoints:
-            if (
-                urlsplit(url).path.lower().endswith(NOISE_EXT)
-                or any(prefix in urlsplit(url).path.lower() for prefix in NOISE_PREFIX)
-            ):
+            if self._is_noise_endpoint(url):
                 continue
             stripped = _strip_cache_buster(url)
             endpoint_urls.setdefault(_url_identity(stripped), stripped)
         report.endpoints = sorted(endpoint_urls.values())
+        # RG-BUG-018：已探明是兜底页的路径不能继续算作接口
+        report.endpoints = self._drop_catch_all_endpoints(report)
         # 先构建证据，再按证据来源过滤：vendor bundle 的宽泛串不进接口清单
         self._finalize_endpoint_evidence(report)
         report.endpoints = self._filter_vendor_endpoints(report)
+        # RG-COMPOSE-005：所有过滤跑完之后，最后才把相对路径改写成真实地址。
+        # 顺序很关键 —— 过滤（尤其兜底页剔除）依据的是探针打到的原始路径，
+        # 先改写再过滤等于让探针结论全部失配。
+        for prefix in report.api_bases:
+            report.endpoints = self._apply_env_base(report.endpoints, prefix)
         seen: set[tuple[str, str, str]] = set()
         unique_findings: list[Finding] = []
         for finding in report.findings:

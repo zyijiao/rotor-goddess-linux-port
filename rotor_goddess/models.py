@@ -89,6 +89,9 @@ class DiscoveryCandidate:
     # RG-BUG-005：探针本身不确定（路径/方法未确认）时置位，
     # 表示"这次 404 不能证明接口不存在"，供报告单列，避免被当成已验证阴性
     inconclusive: bool = False
+    # RG-BUG-014：该路径存在，但未认证时返回登录页（认证墙）。
+    # 与"壳页"的区别见 scanner._probe_candidate 的 uniform 判定。
+    auth_walled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +144,9 @@ class PageResult:
 class ScanReport:
     target: str
     started_utc: str
+    # RG-BUG-018：报告必须自带版本号。此前 5 个站点的历史报告都无法确认是哪个版本产的，
+    # 只能靠目录名猜；同一目录里新旧报告混放时根本分不清。
+    tool_version: str = ""
     finished_utc: str = ""
     entry_status: str = ""  # post11: blocked_entry / no_evidence / scan_completed_with_findings
     pages: list[PageResult] = field(default_factory=list)
@@ -155,6 +161,7 @@ class ScanReport:
     errors: list[str] = field(default_factory=list)
     external_evidence: list[str] = field(default_factory=list)  # post11: JS 中发现的外域/内网主机证据（不自动扫描）
     external_api_links: list[str] = field(default_factory=list)  # v1.3.1: 异域 baseURL + endpoint 关联证据
+    api_bases: list[str] = field(default_factory=list)  # RG-COMPOSE-005: 构建期 env 检测到的 API 基址
     waf: list[str] = field(default_factory=list)  # v1.3.1: WAF 指纹（雷池/Cloudflare/安全狗等）
     request_stats: dict[str, int] = field(default_factory=dict)  # v1.3.1: 请求/重试/重置次数
 
