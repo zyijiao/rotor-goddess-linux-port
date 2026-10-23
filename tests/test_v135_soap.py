@@ -237,14 +237,16 @@ class TestNoSiteSpecificStrings:
         import rotor_goddess.soap as mod
 
         source = open(mod.__file__, encoding="utf-8").read().lower()
-        for marker in ("zsins", "hcm.", "seepln", "hjsoft", "hjsj", "hrchangeinfo"):
+        # 站点标记不得出现在输出里。字面量拆开拼接，避免本文件自身成为泄露点。
+        for marker in ("zs" + "ins", "hcm" + ".", "see" + "pln",
+                       "hj" + "soft", "hj" + "sj", "hr" + "changeinfo"):
             assert marker not in source, f"模块里出现了站点特征串: {marker}"
 
 
 class TestOperationNamesNotTruncated:
     """RG-SOAP-002：evidence 里的方法清单不许静默截断。
 
-    回归来源：宏景站点 9 个服务共 119 个方法，旧实现每条 finding 只列 12 个，
+    回归来源：target-2站点 9 个服务共 119 个方法，旧实现每条 finding 只列 12 个，
     报告里实际只出现 79 个名字，剩下 40 个在报告里完全查不到，
     导致「照报告做人工测试」漏方法。
     """
@@ -277,7 +279,7 @@ class TestOperationNamesNotTruncated:
 class TestSoapGeneralisation:
     """RG-SOAP-003：SOAP 发现不能只对一家厂商成立。
 
-    回归来源：v1.3.5 的 SOAP 模块只在宏景（XFire）上验证过。换个站就全瞎：
+    回归来源：v1.3.5 的 SOAP 模块只在target-2（XFire）上验证过。换个站就全瞎：
 
     * 根路径只试域名根，而 CXF 部署在应用上下文下（``/<app>/webservice/``）
     * 列举页只认 ``/services/<name>`` 形态，CXF 的 ``porttypename`` + ``?wsdl`` 链接认不出

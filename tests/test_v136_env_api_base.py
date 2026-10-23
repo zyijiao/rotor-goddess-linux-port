@@ -1,6 +1,6 @@
 """RG-COMPOSE-005：构建期 env API 基址的识别与回填。
 
-来源：audit.zsins.com（Vue CLI + JeecgBoot）。业务代码里的 `get("/sys/user/list")`
+来源：target-5.example（Vue CLI + JeecgBoot）。业务代码里的 `get("/sys/user/list")`
 真正请求的是 `<baseURL>/sys/user/list`，工具只报相对路径时使用者点开永远是 SPA 首页。
 """
 
@@ -48,7 +48,7 @@ def test_ignores_keys_that_are_not_addresses() -> None:
 def test_nested_prefixes_collapse_to_shortest() -> None:
     """`/api/cas`、`/api/onlinePreview` 是 `/api` 下的专用通道，不是并列基址。
 
-    不做这层收敛，"基址唯一"永远不成立，回填永远不生效（audit.zsins.com 实测）。
+    不做这层收敛，"基址唯一"永远不成立，回填永远不生效（target-5.example 实测）。
     """
     evidence = _env_evidence("/api", "/api/cas", "/api/onlinePreview")
     assert detect_env_api_prefix(evidence) == "/api"

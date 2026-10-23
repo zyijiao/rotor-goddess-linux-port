@@ -49,7 +49,7 @@ class ExternalEvidenceHandler(BaseHTTPRequestHandler):
         elif self.path == "/app.js":
             body = (
                 'var a = "http://10.10.12.174:7007/dataViewApi/getAudioTts?x=";\n'
-                'var b = "https://weixin.zsins.com/dataViewApi/";\n'
+                'var b = "https://target-7.example/dataViewApi/";\n'
                 'fetch("https://other.example.com/api/x");\n'
             ).encode()
             self.send_response(200)
@@ -120,12 +120,12 @@ class Post11ExternalEvidenceTests(unittest.TestCase):
                 report, _ = _run(f"http://127.0.0.1:{port}/")
                 joined = "\n".join(report.external_evidence)
                 self.assertIn("10.10.12.174", joined)
-                self.assertIn("weixin.zsins.com", joined)
+                self.assertIn("target-7.example", joined)
                 self.assertIn("other.example.com", joined)
                 # 外域不应进入 endpoints 或 discovered_urls（未被自动扫描）
                 all_scan_urls = "\n".join(report.endpoints + report.discovered_urls + report.javascript_urls)
                 self.assertNotIn("10.10.12.174", all_scan_urls)
-                self.assertNotIn("weixin.zsins.com", all_scan_urls)
+                self.assertNotIn("target-7.example", all_scan_urls)
                 self.assertNotIn("other.example.com", all_scan_urls)
             finally:
                 server.shutdown()

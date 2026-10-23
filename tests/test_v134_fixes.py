@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.3.4 回归：第三个站点（宏景 e-HR / Tomcat + GBK + ExtJS）复测暴露的 6 个缺陷。
+"""v1.3.4 回归：第三个站点（target-2 e-HR / Tomcat + GBK + ExtJS）复测暴露的 6 个缺陷。
 
 RG-BUG-010  非 UTF-8 页面缺 CJK 编码回退 → 中文站点 JS 全乱码，下游连锁 3 类误报
 RG-BUG-011  `PASSWORD=` 正则命中 `XXX_PASSWORD=` 后缀 → UI 文案被当高熵密钥

@@ -1,7 +1,7 @@
 """RG-BUG-014 / 015 / 016：压缩产物噪声与正则越界的回归测试。
 
-三条缺陷都是**换站点验证时暴露**的 —— 在宏景/seepln 上完全看不出来，
-换到一个 UmiJS 压缩单文件靶站（hs.zsins.com）后：
+三条缺陷都是**换站点验证时暴露**的 —— 在target-2/target-1 上完全看不出来，
+换到一个 UmiJS 压缩单文件靶站（target-4.example）后：
 
 * 172 个"接口"里 153 个是假的（模块名碎片、CSS 数值、日期格式）
 * 内网 IP 报出 `10.26.424.298`（末段 424 > 255）
@@ -29,7 +29,7 @@ class TestPathShapeHeuristic:
     @pytest.mark.parametrize(
         "path",
         [
-            # 真接口 / 真模块根（seepln / hcm / hs 线上实际出现过）
+            # 真接口 / 真模块根（target-1 / hcm / hs 线上实际出现过）
             "/api/v1/common",
             "/auth/login",
             "/Seepln-User/",
@@ -177,7 +177,7 @@ class TestCryptoKeyTernaryColon:
 
 
 # ===== RG-BUG-017：sourcemap 源码路径不是接口 =====
-# audit.zsins.com（Vue CLI）实测：1101 个"接口"里 529 个 .vue + 66 个 .ts，
+# target-5.example（Vue CLI）实测：1101 个"接口"里 529 个 .vue + 66 个 .ts，
 # 全部来自 .map 的 sourcesContent 被当 JS 再扫一遍。
 @pytest.mark.parametrize(
     "raw",
@@ -229,7 +229,7 @@ def _report_with(urls, candidates):
 def test_catch_all_paths_are_split_out_not_destroyed() -> None:
     """RG-BUG-021：壳页路径从接口数里排除，但**必须保留**，不能销毁。
 
-    hs.zsins.com 是 SPA，任何不存在的路径都返回同一个 index.html，于是
+    target-4.example 是 SPA，任何不存在的路径都返回同一个 index.html，于是
     `/auth/login` 这类真实前端接口被探针判成 "matches not-found baseline"。
     早期实现直接删除 → 97 条接口掉到 8 条，真接口和噪声一起没了。
     """
