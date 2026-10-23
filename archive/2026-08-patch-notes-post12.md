@@ -18,11 +18,11 @@
 - `match_threats()`: 对象属性上下文的 crypto 命中直接跳过，**除非**匹配文本内含 `CryptoJS.enc.Utf8.parse(`（真实加解密用法）
 - 等号赋值形式（`var key = "..."`）不受影响
 
-**验证**: audit.zsins.com 同参数重扫 hardcoded_crypto_key **456 → 5**（-99%），接口召回 1397 无损。
+**验证**: target-5.example 同参数重扫 hardcoded_crypto_key **456 → 5**（-99%），接口召回 1397 无损。
 
 ## P1. 统一响应（壳页）验证失真（scanner.py + models.py）
 
-**问题**: ekp.zsins.com 对一切路径（含 `/.git/config`、`/.env`、垃圾路径）返回同一匿名壳页
+**问题**: target-6.example 对一切路径（含 `/.git/config`、`/.env`、垃圾路径）返回同一匿名壳页
 （302→anonym.jsp，随机 token + 固定标题"登录系统"），72 条"已验证"全为假阳性。
 
 **修复**（`_matches_not_found` 重构，两轮迭代）:
@@ -30,7 +30,7 @@
 2. 壳页签名：与 not-found 基线（随机 URL）**同 content_type + 同标题 + 长度±2%** 即视为同一壳页拒绝
    - 踩坑记录: 精确长度匹配被随机 token 长度波动打败（17453-17513）；原 fallback 依赖 marker_digest 被随机内容污染
 
-**验证**: ekp.zsins.com 重扫 verified **87 → 13**，剩余为真实资源（sessionValidate.jsp/e404.jsp/dialog 模板等），`.git/.env/垃圾路径` 全剔除。
+**验证**: target-6.example 重扫 verified **87 → 13**，剩余为真实资源（sessionValidate.jsp/e404.jsp/dialog 模板等），`.git/.env/垃圾路径` 全剔除。
 
 ## P2. sql_error vendor 降级（threats.py）
 

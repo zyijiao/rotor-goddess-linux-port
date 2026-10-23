@@ -61,7 +61,7 @@ def is_vendor_source(url: str) -> bool:
 
 # RG-BUG-017：sourcemap 的 sourcesContent 会被当作 JS 扫一遍，里面的
 # `./App.vue`、`src/api/geo.ts` 这类**源码文件相对路径**会被解析成
-# `https://host/js/App.vue` 并进入接口清单（audit.zsins.com 实测 595/1101）。
+# `https://host/js/App.vue` 并进入接口清单（target-5.example 实测 595/1101）。
 # 源码后缀与静态资源一样，都不是接口。
 NOISE_EXT = (
     ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
@@ -876,7 +876,7 @@ def is_i18n_source(url: str) -> bool:
 # Vue CLI / webpack DefinePlugin 会把 `process.env.VUE_APP_API_BASE_URL` 在**构建期**
 # 内联成字面量，产物里剩下的形态是普通对象属性：
 #   const n={VUE_APP_API_BASE_URL:"https://host//api", VUE_APP_FILE_BASE_URL:"http://10.0.0.2"}
-# 这种写法不是 `axios.create({baseURL})`，CLIENT_BASE_RE 匹配不到（audit.zsins.com 实测）。
+# 这种写法不是 `axios.create({baseURL})`，CLIENT_BASE_RE 匹配不到（target-5.example 实测）。
 # 键名按"通用命名约定"识别，不针对任何站点硬编码。
 ENV_BASE_KEY_RE = re.compile(
     r"(?:BASE_?URL|BASE_?PATH|API_?URL|API_?PREFIX|API_?HOST|API_?ROOT"

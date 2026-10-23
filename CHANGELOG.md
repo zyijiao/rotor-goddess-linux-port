@@ -26,20 +26,20 @@
 ## [1.3.7] — 2026-10-23
 
 > 本版本只修复 1 条缺陷，但性质特殊：**它是 v1.3.6 自己引入的回归**。
-> v1.3.6 发布后按惯例做三站回归复测（hcm / seepln / hs.zsins），
-> hs.zsins 的接口数从 97 掉到 8 —— 修复缺陷的动作本身把真接口删掉了。
+> v1.3.6 发布后按惯例做三站回归复测（target-2 / target-1 / target-4），
+> target-4 的接口数从 97 掉到 8 —— 修复缺陷的动作本身把真接口删掉了。
 > 教训：**"过滤"必须实现成"分离+标注"，不能实现成"删除"**。
 
-### RG-BUG-021：壳页剔除会销毁真实接口（回归，hs.zsins 97 → 8）
+### RG-BUG-021：壳页剔除会销毁真实接口（回归，target-4 97 → 8）
 
-**站点**：hs.zsins.com（UmiJS/React SPA，多主机部署）
+**站点**：target-4.example（UmiJS/React SPA，多主机部署）
 
-**现象**：v1.3.6 复测 hs.zsins 时接口数从 **97 掉到 8**，丢掉的包括
+**现象**：v1.3.6 复测 target-4 时接口数从 **97 掉到 8**，丢掉的包括
 `/auth/login`、`/auth/resetPwd`、`/auth/getSmsCode`、`/dictionary/listByCodes`、
 `/urp/user/getCurrentPermissionScope`、`/api/v1/policy`、`/api/v1/quote`…
 全是真实的前端接口。
 
-**根因**：这是 RG-BUG-018 引入的**破坏性删除**造成的。hs.zsins 是 SPA，
+**根因**：这是 RG-BUG-018 引入的**破坏性删除**造成的。target-4 是 SPA，
 任何不存在的路径都返回同一个 `index.html`，于是探针如实判成：
 
 ```
@@ -48,8 +48,8 @@
 /dictionary/listByCodes → matches not-found baseline
 ```
 
-探针的**判断没错** —— 这些路径在 `hs.zsins.com` 这个主机上确实不存在。
-但它们真正的后端在另外 28 个 `zsins-property-*-ui.hs.{dev,sit,uat,}.zsins.com`
+探针的**判断没错** —— 这些路径在 `target-4.example` 这个主机上确实不存在。
+但它们真正的后端在另外 28 个 `app-*.multi-host.example`
 主机上。RG-BUG-018 把"本主机没有"直接当成"不是接口"然后删除，
 **信息被销毁了，这不是降噪**。
 
@@ -66,28 +66,37 @@
 
 | 站点 | 基线 | 现在 | 差额去向 |
 |---|---|---|---|
-| hs.zsins | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（已归 `external_evidence`）+ 1 条 `app.ts` 源码 |
-| seepln | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
-| audit.zsins | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
+| target-4 | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（已归 `external_evidence`）+ 1 条 `app.ts` 源码 |
+| target-1 | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
+| target-5 | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
+
+### 遗留到下一版（v1.3.8 候选）
+
+- **RG-TODO-001 跨主机 baseURL 映射**：多主机 SPA 的接口归属。target-4 那 60 条壳页路径的
+  真实宿主主机目前只能列在 `external_evidence`，**没有建立「路径 → 主机」的对应关系**。
+  需要按 `VUE_APP_*_BASE_URL` / `axios.create` 的 host 分组，把每条路径挂到具体主机下。
+  **改动面大于本版，单独排期。**
+- **RG-TODO-002 vendor 误报**：53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`）。
+- **RG-TODO-003 target-2 根路径 404 待二次确认**（初判为站点侧变化）。
 
 ---
 
 ## [1.3.6] — 2026-10-22
 
 > 本版本累计修复 8 条缺陷，来自**四个验证站点**：
-> 宏景（多页 jQuery）、seepln（Vue2）、hs.zsins（UmiJS）、**audit.zsins（Vue CLI + SPA catch-all）**。
+> target-2（多页 jQuery）、target-1（Vue2）、target-4（UmiJS）、**target-5（Vue CLI + SPA catch-all）**。
 > 前三条见 RG-BUG-016/014/015；RG-BUG-017/018/019/020 与 RG-COMPOSE-005 来自第五个站点的极端场景。
 
 ### RG-BUG-017：sourcemap 源码路径被当成接口（.vue/.ts 占 54%）
 
-**站点**：audit.zsins.com（Vue CLI，215 个 chunk）
+**站点**：target-5.example（Vue CLI，215 个 chunk）
 
 **现象**：工具报 1101 个接口，其中 **529 个 `.vue`、66 个 `.ts`**：
 
 ```
-https://audit.zsins.com/js/App.vue
-https://audit.zsins.com/js/account/center/page/Article.vue
-https://audit.zsins.com/js/src/api/geo.ts
+https://target-5.example/js/App.vue
+https://target-5.example/js/account/center/page/Article.vue
+https://target-5.example/js/src/api/geo.ts
 ```
 
 **根因**：`.map` 文件的 `sourcesContent` 会被当作 JS 源码再扫一遍，里面的
@@ -122,7 +131,7 @@ https://audit.zsins.com/js/src/api/geo.ts
 
 **保留**：未探测路径、401/403（认证墙）、405（方法不允许）—— 它们是真接口，不能误删。
 
-**效果**：503 → **407**（audit.zsins.com 实测，累计 1101 → 407，降幅 63%）。
+**效果**：503 → **407**（target-5.example 实测，累计 1101 → 407，降幅 63%）。
 
 ### RG-COMPOSE-005：未回填构建期 env API 基址，接口路径全部差一个路径段
 
@@ -136,8 +145,8 @@ https://audit.zsins.com/js/src/api/geo.ts
 
 ```js
 Object({NODE_ENV:"production",
-        VUE_APP_API_BASE_URL:"https://audit.zsins.com//api",
-        VUE_APP_CAS_BASE_URL:"https://audit.zsins.com//api/cas", ...})
+        VUE_APP_API_BASE_URL:"https://target-5.example//api",
+        VUE_APP_CAS_BASE_URL:"https://target-5.example//api/cas", ...})
 ```
 
 而工具的 `CLIENT_BASE_RE` 只认 `axios.create({baseURL:...})` 这一种写法，完全匹配不到。
@@ -160,7 +169,7 @@ Object({NODE_ENV:"production",
 - **不能让 env 基址参与同 bundle 组合**：它是全局构建常量，混进 `client_bases` 会把
   vendor 包里的路径乱拼，候选池被组合项占满，已探测从 120 掉到 30
 
-**效果**：audit.zsins.com **397 条接口中 357 条（90%）回填为真实地址**，
+**效果**：target-5.example **397 条接口中 357 条（90%）回填为真实地址**，
 抽样 16 条复核：**0 条 SPA 假路径**，14 条 401（后端路由存在）、2 条 200 真实 JSON。
 `/api/sys/user/querySysUser`、`/api/sys/user/checkOnlyUser`、`/api/sys/getEncryptedString`
 三个未授权接口现在都能直接从报告里点开。报告中新增 **「API 基址 /api」** 卡片。
@@ -171,7 +180,7 @@ Object({NODE_ENV:"production",
 
 ### RG-BUG-019：站点根一级静态目录被当成接口（i18n 语言码）
 
-**现象**：接口清单里有 40 条 `https://audit.zsins.com/js/ar-sa`、`/js/de-at`、`/js/en-SG`……
+**现象**：接口清单里有 40 条 `https://target-5.example/js/ar-sa`、`/js/de-at`、`/js/en-SG`……
 
 **根因**：这些是 date-fns 的 locale 模块名，被提取器当成业务路径。`NOISE_PREFIX` 只挡了
 `/static/`、`/dist/`、`/assets/`、`/public/`、`/build/`，**没有挡站点根的一级目录 `/js/`**。
@@ -204,11 +213,11 @@ Object({NODE_ENV:"production",
 抽样 14 条复核：0 条 SPA 假路径。
 
 > 三条缺陷全部来自**第四个验证站点（UmiJS 压缩单文件靶站）**。
-> 在宏景、seepln 上一条都看不出来 —— 又一个"只在一个目标上调通"的例子。
+> 在target-2、target-1 上一条都看不出来 —— 又一个"只在一个目标上调通"的例子。
 
 ### RG-BUG-016：压缩 JS 产出整片假接口（172 条里 153 条是垃圾）
 
-真实数据：`hs.zsins.com` 的 `umi.js`（1.3MB，无 sourcemap）扫描后报 **172 个接口**，
+真实数据：`target-4.example` 的 `umi.js`（1.3MB，无 sourcemap）扫描后报 **172 个接口**，
 其中 153 个是假的：
 
 ```
@@ -237,7 +246,7 @@ Object({NODE_ENV:"production",
 其中薄封装调用额外要求"带前导斜杠，或至少两段且有一段是正常目录名"。
 
 **关键约束：不能按"含大写就丢"这种粗暴规则判。** 第一版就是这么写的，直接
-把 seepln 的 15 个真实模块根全杀了：
+把 target-1 的 15 个真实模块根全杀了：
 
 ```
 /Seepln-User/  /SeeplnFoundation/  /Glp/  /Starbucks/  /jobClient/  /DynamicForm/
@@ -250,8 +259,8 @@ Object({NODE_ENV:"production",
 | 站点 | 修前 | 修后 | 真接口丢失 |
 |---|---|---|---|
 | hs（UmiJS 压缩包） | 172 接口 / 5 发现 | **97 / 3** | 0 |
-| seepln | 99 / 17 | 97 / 17 | 0（丢的 2 条是站点根 `/` 与静态目录 `/js`） |
-| 宏景 | 99 / 36 | 97 / 36 | 0（丢的是等价形式，如 `org_tree.do` 与 `org_tree.do?flag=`） |
+| target-1 | 99 / 17 | 97 / 17 | 0（丢的 2 条是站点根 `/` 与静态目录 `/js`） |
+| target-2 | 99 / 36 | 97 / 36 | 0（丢的是等价形式，如 `org_tree.do` 与 `org_tree.do?flag=`） |
 
 **已知残余**：单段 3 字符的模块碎片（`/byt` `/kpp` `/Oqs`）与真实模块根（`/Glp` `/ufh`）
 形态完全一致，纯静态无法区分 —— 这类会保留，属于可接受的噪声。
@@ -286,7 +295,7 @@ Object({NODE_ENV:"production",
 这种 SOAP 端点到目前为止**从来没被请求过**。企业 Java 系统的同步接口几乎不鉴权，
 WSDL 直接把方法清单交出去，而方法名本身就是攻击面。
 
-**实测代价**（hcm.zsins.com:8888）：漏掉 **9 个未授权 SOAP 服务、约 100 个业务方法**，
+**实测代价**（target-2.example:8888）：漏掉 **9 个未授权 SOAP 服务、约 100 个业务方法**，
 其中 `ProcessService.initExecuteSql(sql, ...)` 直接吃 SQL 字符串，
 `HrService.createUser/removeUser` 可写库，`HrSoapService.getSysEtoken` 返回令牌。
 而工具当次报告只有 7 条 `login_surface`/`info` —— 这整片是空白。
@@ -306,7 +315,7 @@ WSDL 直接把方法清单交出去，而方法名本身就是攻击面。
 正文才是 `Available Services:` 列表。第一版按状态码丢包，导致 `/services/` 被判死、
 一个服务名都拿不到。现在只挡传输层错误，状态码交给内容判定。
 
-**验证**（hcm.zsins.com:8888，`--discover`）：
+**验证**（target-2.example:8888，`--discover`）：
 
 | 指标 | v1.3.4 | v1.3.5 |
 |---|---|---|
@@ -356,10 +365,10 @@ curl 一行就能看到，工具扫描三遍**全是 0 接口 0 发现**。拆�
 
 | 站点 | 栈 | 修前 | 修后 | 结论 |
 |---|---|---|---|---|
-| 宏景 | XFire | 9 服务 / 98 接口 / 36 发现 | 9 / 98 / 36 | 一条没丢 |
-| seepln | Spring/网关 | 99 接口 / 17 发现 | 99 / 17 | 无 SOAP 误报 |
+| target-2 | XFire | 9 服务 / 98 接口 / 36 发现 | 9 / 98 / 36 | 一条没丢 |
+| target-1 | Spring/网关 | 99 接口 / 17 发现 | 99 / 17 | 无 SOAP 误报 |
 
-> 回归中第一版把宏景数成 18 个服务 —— 那就是上面第 4 条语义去重缺位的表现，被这一轮抓掉了。
+> 回归中第一版把target-2数成 18 个服务 —— 那就是上面第 4 条语义去重缺位的表现，被这一轮抓掉了。
 
 **测试**：新增 `TestSoapGeneralisation` 8 例（应用上下文候选、CXF 列举页解析、
 portType-only WSDL 解析、types+portType 不重复）。全套 `246 passed, 1 skipped`。
@@ -367,7 +376,7 @@ portType-only WSDL 解析、types+portType 不重复）。全套 `246 passed, 1 
 
 **RG-SOAP-002（同批修的第二个缺陷）**：`soap_endpoint_exposed` 的 evidence 原先
 `sorted(operation_names)[:12]` —— 一个 23 方法的服务会静默丢掉 11 个名字。
-实测宏景 9 个服务共 **119 个方法，报告里只写出 79 个，40 个名字在报告中完全查不到**，
+实测target-2 9 个服务共 **119 个方法，报告里只写出 79 个，40 个名字在报告中完全查不到**，
 "照报告做人工测试"必然漏方法。现放宽到 `MAX_OPERATIONS_IN_EVIDENCE = 60`，
 超出时明确写「另有 N 个未列出」而不是静默截断；类别聚合列表同样处理。
 
@@ -380,11 +389,11 @@ portType-only WSDL 解析、types+portType 不重复）。全套 `246 passed, 1 
 
 ## [1.3.4] — 2026-10-21
 
-**第三个站点复测（宏景 e-HR：Tomcat + GBK + ExtJS/JQuery 多页 JSP）。**
+**第三个站点复测（target-2 e-HR：Tomcat + GBK + ExtJS/JQuery 多页 JSP）。**
 这轮抓到的最严重一条不是"漏报"而是"**过度过滤**"——工具把 59 条真实接口当成垃圾页扔了，
 其中就包括 `GetPasswordServlet`、`select_user_obj.do` 这类最该看的入口。
 
-复测数据（同一目标 hcm.zsins.com:8888，v1.3.3 → v1.3.4）：
+复测数据（同一目标 target-2.example:8888，v1.3.3 → v1.3.4）：
 
 | 指标 | v1.3.3 | v1.3.4 |
 |---|---:|---:|
@@ -394,7 +403,7 @@ portType-only WSDL 解析、types+portType 不重复）。全套 `246 passed, 1 
 | findings | 11 | **7** |
 | 其中误报 | **5** | **0** |
 
-seepln（第二个站点）回归：接口 99→99、已验证 9→9、**没有丢任何接口**，
+target-1（第二个站点）回归：接口 99→99、已验证 9→9、**没有丢任何接口**，
 findings 21→17，少掉的 4 条全是误报（`Password: 'Change Password'` 这类 UI 文案）。
 
 | 编号 | 缺陷 | 根因 | 修法 |
@@ -414,11 +423,11 @@ findings 21→17，少掉的 4 条全是误报（`Password: 'Change Password'` �
 
 | 编号 | 问题 | 修法 |
 |---|---|---|
-| RG-BUG-016 | 「需认证」标签只凭响应体里有密码框就打，seepln 的 404 页头部挂着登录弹窗 → 136 条 404 全被标成需认证 | 标签必须由 uniform 判定确认（共享摘要 ≠ 基线摘要）才置位；单条不构成认证墙，只按普通 200 收下 |
+| RG-BUG-016 | 「需认证」标签只凭响应体里有密码框就打，target-1 的 404 页头部挂着登录弹窗 → 136 条 404 全被标成需认证 | 标签必须由 uniform 判定确认（共享摘要 ≠ 基线摘要）才置位；单条不构成认证墙，只按普通 200 收下 |
 | RG-BUG-017 | `requests` 默认跟随跳转，`302 → 登录页` 最终只剩 200，跳转链丢失，报告里看不出墙是 302 拦的 | `ProbeResult` 新增 `redirect_chain`（取 `response.history`），认证墙备注里带上「302 → .../hrlogon.jsp」 |
 
 这两条说明一件事：**认证墙的判据是"与不存在路径的响应做对照"，不是"页面里有没有登录框"。**
-seepln 的结果正好反证了这一点（需认证 0 条，与实际相符）。
+target-1 的结果正好反证了这一点（需认证 0 条，与实际相符）。
 
 测试：`193 passed, 1 skipped`（新增 `tests/test_v134_fixes.py` 51 条）。
 
@@ -430,7 +439,7 @@ seepln 的结果正好反证了这一点（需认证 0 条，与实际相符）�
 ——站点里没有 axios、没有拦截器、没有 webpack chunk，所以那批修复只能算「不适用」。
 但这轮把另一种技术栈的缺陷全暴露出来了：jQuery 系的 `$.ajax` 支持**整条链路是死的**。**
 
-复测数据（seepln.zsins.com，同一目标 v1.3.2 → v1.3.3）：
+复测数据（target-1.example，同一目标 v1.3.2 → v1.3.3）：
 
 | 指标 | v1.3.2 | v1.3.3 |
 |---|---:|---:|
@@ -615,8 +624,8 @@ seepln 的结果正好反证了这一点（需认证 0 条，与实际相符）�
 
 | 问题 | 实现 | 效果 |
 |---|---|---|
-| `hardcoded_crypto_key` 系统性误报 | `_is_object_property_context()`：匹配位置前导为 `{`/`[`/`,`/`:` 判为对象属性上下文，直接跳过；除非内含 `CryptoJS.enc.Utf8.parse(` | audit.zsins.com **456 → 5**（-99%），接口召回 1397 无损 |
-| 统一响应（壳页）验证失真 | `DiscoveryCandidate.uniform`：同 host ≥3 条相同响应体即降级；`_matches_not_found` 按 content_type + 标题 + 长度 ±2% 判同 | ekp.zsins.com verified **87 → 13**，`.git/.env/垃圾路径` 全剔除 |
+| `hardcoded_crypto_key` 系统性误报 | `_is_object_property_context()`：匹配位置前导为 `{`/`[`/`,`/`:` 判为对象属性上下文，直接跳过；除非内含 `CryptoJS.enc.Utf8.parse(` | target-5.example **456 → 5**（-99%），接口召回 1397 无损 |
+| 统一响应（壳页）验证失真 | `DiscoveryCandidate.uniform`：同 host ≥3 条相同响应体即降级；`_matches_not_found` 按 content_type + 标题 + 长度 ±2% 判同 | target-6.example verified **87 → 13**，`.git/.env/垃圾路径` 全剔除 |
 | `sql_error` 命中 vendor | `_source_aware_severity` 增加分支 | 降为 `info` |
 
 **踩坑记录**：精确长度匹配会被随机 token 的长度波动（17453–17513）打败；

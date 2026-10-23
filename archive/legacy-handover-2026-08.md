@@ -181,7 +181,7 @@ post11 建议优先级：
 
 # 附录 A：2026-08-18 现场补丁记录（已并入源码）
 
-> 背景：Kali 侧测试 apptest.zsins.com 时发现工具漏报（2 endpoints），定位到变量拼接前缀丢失，现场修复并回传。补丁已合并进本目录 `rotor_goddess/{extractors,threats}.py`（site-packages 已同步，40 个 pytest 用例通过）。存档：`patches/`（diff 供开发对照合入正式仓库）。
+> 背景：Kali 侧测试 target-8.example 时发现工具漏报（2 endpoints），定位到变量拼接前缀丢失，现场修复并回传。补丁已合并进本目录 `rotor_goddess/{extractors,threats}.py`（site-packages 已同步，40 个 pytest 用例通过）。存档：`patches/`（diff 供开发对照合入正式仓库）。
 
 ## A1. extractors.py — 变量拼接路径提取（P0）
 
@@ -201,7 +201,7 @@ post11 建议优先级：
 
 ## A3. 验证
 
-- apptest.zsins.com 复测：endpoints 2→11（真实前缀找回），findings 0→6
+- target-8.example 复测：endpoints 2→11（真实前缀找回），findings 0→6
 - 单文件提取：appRequestURl.js 2→8 接口
 - pytest：40 passed
 
@@ -269,18 +269,18 @@ post11 建议优先级：
   （`key:"action"`/`key:"rowIndex"`/`key:"operation"` 等 JS 对象字面量属性）
 - 实现：`threats.py` 新增 `_is_object_property_context()`；对象属性上下文排除，
   除非匹配文本内含 `CryptoJS.enc.Utf8.parse(`（真实加解密用法）；等号赋值不受影响
-- 验证：audit.zsins.com 重扫 hardcoded_crypto_key 456→5（-99%），接口召回 1397 无损
+- 验证：target-5.example 重扫 hardcoded_crypto_key 456→5（-99%），接口召回 1397 无损
 
 ## C2. 统一响应（壳页）验证失真修复（P1）
 
-- 背景：ekp.zsins.com 对一切路径返回同一匿名壳页（302→anonym.jsp，随机 token+固定标题），
+- 背景：target-6.example 对一切路径返回同一匿名壳页（302→anonym.jsp，随机 token+固定标题），
   72 条"已验证"（.git/.env/actuator）全为假阳性
 - 实现：
   - `models.py`：DiscoveryCandidate 新增 `uniform` 字段
   - `scanner.py`：同 host ≥3 个不同路径相同响应体 → uniform 标记，verified 降级
   - `_matches_not_found` 重构：与 not-found 基线（随机 URL）同 content_type+同标题+长度±2%
     视为同一壳页（踩坑：精确长度被随机 token 波动打败；marker_digest 被随机内容污染）
-- 验证：ekp.zsins.com 重扫 verified 87→13，剩余为真实资源（sessionValidate.jsp/dialog 模板等）
+- 验证：target-6.example 重扫 verified 87→13，剩余为真实资源（sessionValidate.jsp/dialog 模板等）
 
 ## C3. sql_error vendor 降级（P2）
 

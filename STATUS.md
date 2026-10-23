@@ -20,22 +20,22 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 
 ## 二 A01、v1.3.7（修复 v1.3.6 自己引入的回归）
 
-> 来源：**v1.3.6 发布后的三站回归复测**（hcm / seepln / hs.zsins）。
+> 来源：**v1.3.6 发布后的三站回归复测**（target-2 / target-1 / target-4）。
 > 这是本工具第一次出现"修缺陷的动作本身制造缺陷"，教训记在 CHANGELOG 正文里。
 
 | 缺陷 | 现象 | 修复 | 状态 |
 |---|---|---|---|
-| **RG-BUG-021** | 壳页剔除会销毁真实接口：hs.zsins（SPA）接口数 97 → 8，丢的全是 `/auth/login`、`/dictionary/listByCodes`、`/api/v1/policy` 这类真接口 | 剔除改为**分离**：`Scanner._split_catch_all_endpoints()` 返回 `(kept, dropped)`，壳页路径移入 `report.endpoints_catch_all`，不计入接口数但**一条不丢**；HTML 报告新增「壳页路径 N」卡片与章节；测试断言 `kept + catch_all == 原清单` | ✅ |
+| **RG-BUG-021** | 壳页剔除会销毁真实接口：target-4（SPA）接口数 97 → 8，丢的全是 `/auth/login`、`/dictionary/listByCodes`、`/api/v1/policy` 这类真接口 | 剔除改为**分离**：`Scanner._split_catch_all_endpoints()` 返回 `(kept, dropped)`，壳页路径移入 `report.endpoints_catch_all`，不计入接口数但**一条不丢**；HTML 报告新增「壳页路径 N」卡片与章节；测试断言 `kept + catch_all == 原清单` | ✅ |
 
 **三站对账（业务接口零丢失）**：
 
 | 站点 | 基线 | 现在 | 差额去向 |
 |---|---|---|---|
-| hs.zsins | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（→ `external_evidence`）+ 1 条 `app.ts` 源码 |
-| seepln | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
-| audit.zsins | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
+| target-4 | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（→ `external_evidence`）+ 1 条 `app.ts` 源码 |
+| target-1 | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
+| target-5 | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
 
-**hcm.zsins.com:8088 根路径返回 404**，属站点侧变化，非本工具缺陷。
+**target-2.example:8088 根路径返回 404**，属站点侧变化，非本工具缺陷。
 
 **346 用例：345 passed, 1 skipped。**
 
@@ -43,7 +43,7 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 
 ## 二 A0、v1.3.6（RG-BUG-017 / 018 / 019 / 020 + RG-COMPOSE-005，第五个站点）
 
-> 来源：`audit.zsins.com`（Vue CLI + SPA catch-all + 7.2MB vendor bundle）
+> 来源：`target-5.example`（Vue CLI + SPA catch-all + 7.2MB vendor bundle）
 
 | 缺陷 | 现象 | 修复 | 状态 |
 |---|---|---|---|
@@ -53,34 +53,38 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 | **RG-BUG-019** | 40 条 `/js/ar-sa`、`/js/de-at` 等 date-fns 语言码被当成接口 | `NON_API_ROOT_SEGMENTS` 归一级静态目录，`Scanner._is_noise_endpoint()` 只比第一段 | ✅ |
 | **RG-BUG-020** | 15 条 `/mock/api/*`、`/mock/vxe/*` 与 `mce_host` 被当成接口 | `NON_API_ROOT_SEGMENTS` 纳入 mock 系列；`_is_noise_endpoint()` 增加根路径判定 | ✅ |
 
-**实测**：audit.zsins.com **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
+**实测**：target-5.example **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
 **349/349 全部带 `/api` 前缀**（覆盖率 100%），抽样 14 条复核 0 条 SPA 假路径。
 
-**下一轮（未做）**：
-- vendor 误报：53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`、`upload_surface: /upload`）
-- 多主机 SPA 的接口归属：hs.zsins 那 60 条壳页路径的真实主机目前只能列在 `external_evidence`，尚未做"路径 → 主机"映射
+**下一轮待修复（v1.3.8 候选）**：
+
+| 编号 | 问题 | 现状 | 影响 |
+|---|---|---|---|
+| **RG-TODO-001** | **跨主机 baseURL 映射**：多主机 SPA 的接口归属 | target-4 那 60 条壳页路径的真实宿主主机只能列在 `external_evidence` 里，**没有把「路径 → 主机」对应起来** | 报告里能看到路径、也能看到主机，但两者是两张互不相干的表，人工得自己拼。要真正解决需按 `VUE_APP_*_BASE_URL` / `axios.create` 的 host 分组，把每条路径挂到具体主机下。改动面比前面几版都大 |
+| **RG-TODO-002** | vendor 误报 | 53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`、`upload_surface: /upload`） | 发现列表信噪比低，人工筛选成本高 |
+| **RG-TODO-003** | target-2 根路径 404 复测 | `target-2.example:8088` 复测时根路径返回 404，1 页 0 接口 | 判断为站点侧变化（服务端确实回 404），但未二次确认，待下轮复测时顺带确认 |
 
 ---
 
 ## 二 A00、v1.3.6 本轮完成（压缩产物噪声 + 两个正则越界）
 
-> 三条全部由**第四个验证站点**（UmiJS 压缩单文件靶站 `hs.zsins.com`）暴露，
-> 在宏景（XFire/GBK/多页）和 seepln（jQuery 多页）上一条都看不出来。
+> 三条全部由**第四个验证站点**（UmiJS 压缩单文件靶站 `target-4.example`）暴露，
+> 在target-2（XFire/GBK/多页）和 target-1（jQuery 多页）上一条都看不出来。
 
 - **RG-BUG-016**（最严重）：压缩 JS 产出整片假接口 —— 172 条里 **153 条是垃圾**
   （模块名碎片 `/0q/z` `/GqU` `/b8u`、CSS 数值 `/3.6px/2px`、日期格式 `/MM/DD/YYYY`）。
   三个漏点叠加：`extract_wrapper_calls` 把 webpack 的 `n("4/ic")` 当接口调用、
   `PATH_RE` 循环零形态校验、`ROOT_REL_RE` 过宽。
   修法：新增 `_looks_like_path_shape()` 统一判定，三处调用点全部接入。
-  **反面教训**：第一版按"含大写就丢"写，直接杀掉 seepln 15 个真实模块根
+  **反面教训**：第一版按"含大写就丢"写，直接杀掉 target-1 15 个真实模块根
   （`/Seepln-User/` `/Glp/` `/Starbucks/`…），改成"整段全是噪声特征才丢"才正确。
 - **RG-BUG-014**：`internal_ip` 用 `\d{1,3}` 放过 `10.26.424.298`（424/298 越界）。
   改用合法八位组；修正过程中自己把 `10.` 分支写成两段导致 `10.28.1.165` 漏报，已补第四段。
 - **RG-BUG-015**：`hardcoded_crypto_key` 把三元冒号 `r.key:"values"` 当 high 密钥。
   新增成员访问判定，`=` 的成员赋值仍上报。
 
-**验证**：hs 172→97 接口（5→3 发现，两条误报消失）/ seepln 99→97（丢的 2 条是站点根与静态目录）/
-宏景 99→97（丢的是等价形式）。真接口零丢失。**311 用例：310 passed, 1 skipped。**
+**验证**：hs 172→97 接口（5→3 发现，两条误报消失）/ target-1 99→97（丢的 2 条是站点根与静态目录）/
+target-2 99→97（丢的是等价形式）。真接口零丢失。**311 用例：310 passed, 1 skipped。**
 
 ## 二 A0、v1.3.5 本轮完成（SOAP/WSDL 整片协议面漏扫）
 
@@ -98,14 +102,14 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
   根路径只试域名根（CXF 在 `/app/webservice/`）、列举页只认 `/services/<name>`、
   `parse_wsdl` 只吃 `<xsd:element>`（CXF 无 `<wsdl:types>`，方法在 `<wsdl:portType>`)。
   修法：应用上下文候选 + 直接从列举页抽 `?wsdl` 链接 + portType 兜底 + 语义去重。
-  验证站点从 0 接口/0 发现 → 1 接口/2 发现；宏景 9/98/36、seepln 99/17 均无回归。
+  验证站点从 0 接口/0 发现 → 1 接口/2 发现；target-2 9/98/36、target-1 99/17 均无回归。
 - **RG-SOAP-002**（同批）：finding 里方法名 `[:12]` 截断 → 119 个方法只写出 79 个，丢 40 个。
   放宽到 60 + 超出时写明「另有 N 个未列出」。
 - **测试**：`tests/test_v135_soap.py` 52 例；全套 246 passed / 1 skipped。
 
 ## 二 A、v1.3.4 本轮完成（第三个站点复测暴露的 6 个缺陷）
 
-第三个站点是**宏景 e-HR**（Tomcat/Coyote + GBK + ExtJS/jQuery 多页 JSP，ActiveX 客户端）。
+第三个站点是**target-2 e-HR**（Tomcat/Coyote + GBK + ExtJS/jQuery 多页 JSP，ActiveX 客户端）。
 这轮最严重的不是漏报，是**过度过滤**：工具把 59 条真实接口当垃圾页扔了。
 
 | 编号 | 缺陷 | 修复位置 | 验证 |
@@ -116,13 +120,13 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 | RG-BUG-012 | 回环地址算「内网泄露」 | `threats.py` `internal_ip` 正则去掉 `127.` | 3 条回环 + 3 条真内网单测 |
 | RG-BUG-013 | vendor bundle 的 findings 未过滤（ExtJS 的 file input） | `threats.py` `VENDOR_HINT_RE`/`VENDOR_PATH_HINT_RE`/`VENDOR_DROP_KINDS` | findings 11 → 7，误报 5 → 0 |
 | RG-BUG-015 | 中间件盲区 + 敏感路径预算饿死 | `discovery.py` `SENSITIVE_PATH_GROUPS`/`interleave_sensitive()`/`sensitive_path_rank()`；`scanner.py` `_context_path_candidates()` | JBoss 整组 7 条全部探测到；8088/8889 生成并探测上下文路径 |
-| RG-BUG-016 | 复测中发现的自伤：「需认证」只凭密码框就打标，seepln 的 404 页带登录弹窗 → 136 条 404 被误标 | `scanner.py` `_probe_candidate`：标签只在 uniform 确认后置位 | seepln 需认证 0 条（与事实相符），hcm 29 条 |
+| RG-BUG-016 | 复测中发现的自伤：「需认证」只凭密码框就打标，target-1 的 404 页带登录弹窗 → 136 条 404 被误标 | `scanner.py` `_probe_candidate`：标签只在 uniform 确认后置位 | target-1 需认证 0 条（与事实相符），target-2 29 条 |
 | RG-BUG-017 | 302→登录页 的跳转链被 requests 内部吃掉，报告只剩 200 | `ProbeResult.redirect_chain` 取 `response.history`，写进认证墙备注 | 备注显示 `302 http://.../hrlogon.jsp` |
 
 **次生发现**：`standalone_sensitive` 每类预算只有 15，89 条静态路径按字母序探 →
 JBoss 那组一条都没探到（与 RG-DISC-006 同类的"分桶饿死"）。改为组间轮转 + 头两组整组优先。
 
-**回归**：seepln 接口 99→99、已验证 9→9、零丢失；findings 21→17，少掉的全是误报。
+**回归**：target-1 接口 99→99、已验证 9→9、零丢失；findings 21→17，少掉的全是误报。
 
 ---
 
@@ -229,8 +233,8 @@ v1.3.2 那 5 个修复在这个站点**一个都没被触发**（没有 axios / 
 | 项 | 怎么做 |
 |---|---|
 | 内网授权点 before/after | 同一参数跑 v1.3.0（`/tmp/rg-baseline` 或 tag `v1.3.0`）与 v1.3.1，对比 `endpoints` / `verified` / `uniform` / `findings` |
-| 已知漏报形态 | `/common/unlockUserCode` → 挂载前缀；dataView 的 `l("api")` 封装；seepln 的 `Api.X + "path"` |
-| WAF 站点 | 雷池（`image.zsins.com` 形态）确认 `blocked_by_waf` 而不是空报告 |
+| 已知漏报形态 | `/common/unlockUserCode` → 挂载前缀；dataView 的 `l("api")` 封装；target-1 的 `Api.X + "path"` |
+| WAF 站点 | 雷池（`target-10.example` 形态）确认 `blocked_by_waf` 而不是空报告 |
 | 重定向站点 | 确认 `redirect_loop_baseline` / `redirect-only` 出现在候选 `error` 里 |
 
 ---

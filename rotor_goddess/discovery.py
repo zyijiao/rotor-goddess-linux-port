@@ -78,7 +78,7 @@ ALT_EXT_MAP = {
 
 # RG-BUG-017：sourcemap 的 sourcesContent 会被当作 JS 扫一遍，里面的
 # `./App.vue`、`src/api/geo.ts` 这类**源码文件相对路径**会被解析成
-# `https://host/js/App.vue` 并进入接口清单（audit.zsins.com 实测 595/1101）。
+# `https://host/js/App.vue` 并进入接口清单（target-5.example 实测 595/1101）。
 # 源码后缀与静态资源一样，都不是接口。
 APP_ASSET_SEGMENTS = {
     "assets", "build", "chunk", "chunks", "css", "dist", "js", "javascript",
@@ -948,7 +948,7 @@ def should_apply_env_prefix(path: str, env_prefix: str) -> bool:
     两道闸：**已有前缀的不重复拼**；**提取噪声不拼**。
     后者是必须的 —— `Accept: application/XML/HTML` 会提出 `/XML/HTML`，
     UA 串会提出 `/Chrome/66`，一律套前缀会让报告里塞满 `/api/XML/HTML`
-    这种根本不存在的地址（audit.zsins.com 实测翻车过）。
+    这种根本不存在的地址（target-5.example 实测翻车过）。
     """
     if not env_prefix or not path or path == "/":
         return False
@@ -974,7 +974,7 @@ def _env_composable_path(item: PathEvidence, env_prefix: str) -> bool:
     只收 `api_endpoint`（确实交给 HTTP 客户端调用的路径），并挡掉提取噪声：
     `Accept: application/XML/HTML` 里的 `/XML/HTML`、UA 串里的 `/Chrome/66`
     这类"看着像路径"的普通字符串。它们按字母序排在前面，会把真正的接口
-    挤出候选预算（audit.zsins.com 实测：前 60 个全是这类垃圾）。
+    挤出候选预算（target-5.example 实测：前 60 个全是这类垃圾）。
     """
     if item.source_kind != "api_endpoint" or _path_depth(item.path) < 2:
         return False
@@ -1005,7 +1005,7 @@ def detect_env_api_prefix(evidence: list[PathEvidence]) -> str:
         return ""
     # 嵌套前缀去重：Vue CLI 应用常同时声明 `/api`、`/api/cas`、`/api/onlinePreview`，
     # 后两者是前者下的专用通道，不是并列基址。只保留**最短的**那几个，
-    # 否则"基址唯一"永远不成立，回填永远不生效（audit.zsins.com 实测）。
+    # 否则"基址唯一"永远不成立，回填永远不生效（target-5.example 实测）。
     ordered = sorted(prefixes, key=len)
     roots = [
         prefix
@@ -1227,7 +1227,7 @@ def generate_discovery_candidates(
             # RG-COMPOSE-005：env 基址**不参与**同 bundle 组合。
             # 它是全局构建常量，作用范围是整个应用而不是所在 bundle；
             # 放进这里会把 vendor 包里的路径和它乱拼，挤占候选预算
-            # （audit.zsins.com 实测：候选被组合项占满，已探测从 120 掉到 30）。
+            # （target-5.example 实测：候选被组合项占满，已探测从 120 掉到 30）。
             # env 基址只用于 `detect_env_api_prefix()` 的路径回填。
             if item.relation_id.startswith("client:env:"):
                 continue

@@ -121,7 +121,7 @@ Verification and design rule:
 
 ### Cross-origin API
 
-- Confirmed: the bundle defines an external `https://weixin.zsins.com/dataViewApi/`
+- Confirmed: the bundle defines an external `https://target-7.example/dataViewApi/`
   baseURL and uses it from explicit GET and POST wrappers.
 - Policy: detect, annotate, and preserve the external origin as evidence, but do
   not automatically scan or probe it.
@@ -345,7 +345,7 @@ Third independent recurrence:
 
 - JSEncrypt PEM output/formatting code produced critical private-key findings.
 
-Observed applications now include shuzhiclm, seepln, and pandian. This is no
+Observed applications now include shuzhiclm, target-1, and pandian. This is no
 longer a one-site library artifact.
 
 Required correction:

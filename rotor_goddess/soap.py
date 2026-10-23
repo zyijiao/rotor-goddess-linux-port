@@ -342,7 +342,7 @@ def build_findings(service: SoapService) -> list[Finding]:
     if not service.operations:
         return findings
     # RG-SOAP-002：原先只列 12 个方法名，实测一个 23 方法的服务会丢掉 11 个，
-    # 报告读者据此无法构造完整测试计划（宏景站点 119 个方法只写出 79 个）。
+    # 报告读者据此无法构造完整测试计划（target-2站点 119 个方法只写出 79 个）。
     # 放宽到 60，同时把服务地址写进 evidence，避免只看到命名空间看不到端点。
     names = sorted(service.operation_names)
     shown_names = names[:MAX_OPERATIONS_IN_EVIDENCE]

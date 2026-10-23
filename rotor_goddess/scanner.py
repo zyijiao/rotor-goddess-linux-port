@@ -1507,7 +1507,7 @@ class Scanner:
 
         # RG-COMPOSE-005：把构建期 API 基址回填进接口清单。
         # 业务代码 `get("/sys/user/list")` 实际请求的是 `<baseURL>/sys/user/list`，
-        # 只报相对路径的话使用者点开永远是 SPA 首页（audit.zsins.com 实测）。
+        # 只报相对路径的话使用者点开永远是 SPA 首页（target-5.example 实测）。
         # 改写只针对通过 should_apply_env_prefix() 的路径，噪声路径原样保留。
         # 只记录基址；**改写放到流水线最后一步**（见 _apply_env_base 调用处）。
         # 提前改写会让"兜底页剔除"失效：探针是拿未加前缀的路径判的，
@@ -1843,7 +1843,7 @@ class Scanner:
 
         RG-BUG-019：站点根的一级目录（`/js/`、`/assets/`、`/mock/`…）里放的不是接口。
         Vue/date-fns 的 locale 模块名会以 `/js/ar-sa`、`/js/en-gb` 形态被当成接口
-        提出来（audit.zsins.com 实测 40 条），数量上不惊人，但会把接口清单的
+        提出来（target-5.example 实测 40 条），数量上不惊人，但会把接口清单的
         整体可信度拉低。只比较**第一段**，避免误杀 `/api/sys/upload/img` 这类合法路径。
         """
         path_lower = urlsplit(url).path.lower()
@@ -1881,7 +1881,7 @@ class Scanner:
         但 `report.endpoints` 保存的是**提取清单**，探针结论并没有回写到里面，
         于是报告的「接口 N」把兜底页一起算了进去。
 
-        audit.zsins.com 实测：120 个候选里 116 个命中 not-found 基线（SPA catch-all），
+        target-5.example 实测：120 个候选里 116 个命中 not-found 基线（SPA catch-all），
         但 1101 个接口一个没少 —— 虚高一个数量级，用户看到的就是「接口数不可信」。
 
         只剔除有**探针实证**的兜底页：

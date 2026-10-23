@@ -163,7 +163,7 @@ class ScanReport:
     external_api_links: list[str] = field(default_factory=list)  # v1.3.1: 异域 baseURL + endpoint 关联证据
     api_bases: list[str] = field(default_factory=list)  # RG-COMPOSE-005: 构建期 env 检测到的 API 基址
     # RG-BUG-021：探针判为"壳页/兜底页"的路径。**只是不计入接口数，不销毁** ——
-    # SPA 站点的接口常挂在别的主机上，删掉等于把真接口一起扔掉（hs.zsins 实测 97→8）。
+    # SPA 站点的接口常挂在别的主机上，删掉等于把真接口一起扔掉（target-4 实测 97→8）。
     endpoints_catch_all: list[str] = field(default_factory=list)
     waf: list[str] = field(default_factory=list)  # v1.3.1: WAF 指纹（雷池/Cloudflare/安全狗等）
     request_stats: dict[str, int] = field(default_factory=dict)  # v1.3.1: 请求/重试/重置次数
