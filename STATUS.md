@@ -18,30 +18,47 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 
 ---
 
-## 二 A0、v1.3.6 第二批（RG-BUG-017 / 018，第五个站点）
+## 二 A01、v1.3.7（修复 v1.3.6 自己引入的回归）
+
+> 来源：**v1.3.6 发布后的三站回归复测**（hcm / seepln / hs.zsins）。
+> 这是本工具第一次出现"修缺陷的动作本身制造缺陷"，教训记在 CHANGELOG 正文里。
+
+| 缺陷 | 现象 | 修复 | 状态 |
+|---|---|---|---|
+| **RG-BUG-021** | 壳页剔除会销毁真实接口：hs.zsins（SPA）接口数 97 → 8，丢的全是 `/auth/login`、`/dictionary/listByCodes`、`/api/v1/policy` 这类真接口 | 剔除改为**分离**：`Scanner._split_catch_all_endpoints()` 返回 `(kept, dropped)`，壳页路径移入 `report.endpoints_catch_all`，不计入接口数但**一条不丢**；HTML 报告新增「壳页路径 N」卡片与章节；测试断言 `kept + catch_all == 原清单` | ✅ |
+
+**三站对账（业务接口零丢失）**：
+
+| 站点 | 基线 | 现在 | 差额去向 |
+|---|---|---|---|
+| hs.zsins | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（→ `external_evidence`）+ 1 条 `app.ts` 源码 |
+| seepln | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
+| audit.zsins | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
+
+**hcm.zsins.com:8088 根路径返回 404**，属站点侧变化，非本工具缺陷。
+
+**346 用例：345 passed, 1 skipped。**
+
+---
+
+## 二 A0、v1.3.6（RG-BUG-017 / 018 / 019 / 020 + RG-COMPOSE-005，第五个站点）
 
 > 来源：`audit.zsins.com`（Vue CLI + SPA catch-all + 7.2MB vendor bundle）
 
 | 缺陷 | 现象 | 修复 | 状态 |
 |---|---|---|---|
 | **RG-BUG-017** | 1101 个接口里 529 个 `.vue` + 66 个 `.ts` —— sourcemap 的 `sourcesContent` 被当 JS 扫，源码相对路径被解析成接口 | `NOISE_EXT` 补源码后缀；**消除 `NOISE_EXT`/`NOISE_PREFIX` 的三处重复定义**（收敛到 `extractors.py`）；`PATH_RE` 分支改用统一常量 | ✅ |
-| **RG-BUG-018** | 探针已判 116 个候选为 `matches not-found baseline`，但 `report.endpoints` 一个没少（提取清单未回写探针结论），报告"接口数"与"壳页/有效数"自相矛盾 | 新增 `Scanner._drop_catch_all_endpoints()`，剔除有探针实证的兜底页；401/403/405/未探测一律保留 | ✅ |
-
+| **RG-BUG-018** | 探针已判 116 个候选为 `matches not-found baseline`，但 `report.endpoints` 一个没少（提取清单未回写探针结论），报告"接口数"与"壳页/有效数"自相矛盾 | 剔除有探针实证的兜底页；401/403/405/未探测一律保留。⚠️ 删除语义在 v1.3.7 被 RG-BUG-021 改为分离 | ✅ |
 | **RG-COMPOSE-005** | 报告里是 `/sys/user/querySysUser`，真实地址是 `/api/sys/user/querySysUser` —— 点开只得 SPA 首页 | 新增 `extract_env_base_urls()` 识别 DefinePlugin 内联的 env 配置；`detect_env_api_prefix()` 做嵌套前缀收敛；`should_apply_env_prefix()` 守卫；流水线**最后一步**改写 | ✅ |
-
-| **RG-BUG-019** | 40 条 `/js/ar-sa`、`/js/de-at` 等 date-fns 语言码被当成接口 | `STATIC_ROOT_SEGMENTS` 归一级静态目录，`Scanner._is_noise_endpoint()` 只比第一段 | ✅ |
-
+| **RG-BUG-019** | 40 条 `/js/ar-sa`、`/js/de-at` 等 date-fns 语言码被当成接口 | `NON_API_ROOT_SEGMENTS` 归一级静态目录，`Scanner._is_noise_endpoint()` 只比第一段 | ✅ |
 | **RG-BUG-020** | 15 条 `/mock/api/*`、`/mock/vxe/*` 与 `mce_host` 被当成接口 | `NON_API_ROOT_SEGMENTS` 纳入 mock 系列；`_is_noise_endpoint()` 增加根路径判定 | ✅ |
-
-| **RG-BUG-021** | 壳页剔除会销毁真实接口（hs.zsins 97 → 8，丢的全是 `/auth/login` 这类真接口） | 剔除改为**分离**：壳页路径移入 `endpoints_catch_all`，不计入接口数但一条不丢；测试断言 `kept + catch_all == 原清单` | ✅ |
 
 **实测**：audit.zsins.com **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
 **349/349 全部带 `/api` 前缀**（覆盖率 100%），抽样 14 条复核 0 条 SPA 假路径。
-**346 用例：345 passed, 1 skipped。**
 
 **下一轮（未做）**：
-- 剩余 40 条无前缀项全是 `/js/ar-sa`…`/js/en-nz` 这类 **i18n 语言码**，以及模板自带的 `/mock/api/*`
-- 发现噪声：53 条里约 50 条是 vendor 误报（`KEY='findIndex'`、`token:"comment"`）
+- vendor 误报：53 条发现里约 50 条是库代码噪声（`KEY='findIndex'`、`token:"comment"`、`upload_surface: /upload`）
+- 多主机 SPA 的接口归属：hs.zsins 那 60 条壳页路径的真实主机目前只能列在 `external_evidence`，尚未做"路径 → 主机"映射
 
 ---
 

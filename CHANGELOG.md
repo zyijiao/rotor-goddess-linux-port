@@ -23,11 +23,60 @@
 
 ---
 
+## [1.3.7] — 2026-10-23
+
+> 本版本只修复 1 条缺陷，但性质特殊：**它是 v1.3.6 自己引入的回归**。
+> v1.3.6 发布后按惯例做三站回归复测（hcm / seepln / hs.zsins），
+> hs.zsins 的接口数从 97 掉到 8 —— 修复缺陷的动作本身把真接口删掉了。
+> 教训：**"过滤"必须实现成"分离+标注"，不能实现成"删除"**。
+
+### RG-BUG-021：壳页剔除会销毁真实接口（回归，hs.zsins 97 → 8）
+
+**站点**：hs.zsins.com（UmiJS/React SPA，多主机部署）
+
+**现象**：v1.3.6 复测 hs.zsins 时接口数从 **97 掉到 8**，丢掉的包括
+`/auth/login`、`/auth/resetPwd`、`/auth/getSmsCode`、`/dictionary/listByCodes`、
+`/urp/user/getCurrentPermissionScope`、`/api/v1/policy`、`/api/v1/quote`…
+全是真实的前端接口。
+
+**根因**：这是 RG-BUG-018 引入的**破坏性删除**造成的。hs.zsins 是 SPA，
+任何不存在的路径都返回同一个 `index.html`，于是探针如实判成：
+
+```
+/api/v1/policy      → uniform（5 个路径返回相同响应体，壳页/fallback）
+/auth/login         → matches not-found baseline
+/dictionary/listByCodes → matches not-found baseline
+```
+
+探针的**判断没错** —— 这些路径在 `hs.zsins.com` 这个主机上确实不存在。
+但它们真正的后端在另外 28 个 `zsins-property-*-ui.hs.{dev,sit,uat,}.zsins.com`
+主机上。RG-BUG-018 把"本主机没有"直接当成"不是接口"然后删除，
+**信息被销毁了，这不是降噪**。
+
+**修复**：把剔除改成**分离**——
+- `report.endpoints` 仍只算通过验证的路径（接口数不虚高）
+- 壳页路径移入新的 `report.endpoints_catch_all`，**一条都不丢**
+- HTML 报告新增「壳页路径 N」卡片和独立章节，注明"可能挂在其他主机上的真实接口，
+  请结合外部主机证据人工确认"
+
+**校验方式（关键）**：断言 `kept + catch_all == 原清单`，测试里写死这条不变式，
+防止以后再把"过滤"实现成"删除"。
+
+**三站复测对账（业务接口零丢失）**：
+
+| 站点 | 基线 | 现在 | 差额去向 |
+|---|---|---|---|
+| hs.zsins | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（已归 `external_evidence`）+ 1 条 `app.ts` 源码 |
+| seepln | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
+| audit.zsins | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
+
+---
+
 ## [1.3.6] — 2026-10-22
 
-> 本版本累计修复 9 条缺陷，来自**四个验证站点**：
+> 本版本累计修复 8 条缺陷，来自**四个验证站点**：
 > 宏景（多页 jQuery）、seepln（Vue2）、hs.zsins（UmiJS）、**audit.zsins（Vue CLI + SPA catch-all）**。
-> 前三条见 RG-BUG-016/014/015，RG-BUG-017/018 与 RG-COMPOSE-005 来自第五个站点的极端场景。
+> 前三条见 RG-BUG-016/014/015；RG-BUG-017/018/019/020 与 RG-COMPOSE-005 来自第五个站点的极端场景。
 
 ### RG-BUG-017：sourcemap 源码路径被当成接口（.vue/.ts 占 54%）
 
@@ -153,46 +202,6 @@ Object({NODE_ENV:"production",
 **效果**：362 → **349**，`/mock` 与 `mce_host` 残留均为 **0**，
 且这是第一次达到 **349/349 全部带 `/api` 前缀**（覆盖率 100%）。
 抽样 14 条复核：0 条 SPA 假路径。
-
-### RG-BUG-021：壳页剔除会销毁真实接口（回归，hs.zsins 97 → 8）
-
-**站点**：hs.zsins.com（UmiJS/React SPA，多主机部署）
-
-**现象**：v1.3.6 复测 hs.zsins 时接口数从 **97 掉到 8**，丢掉的包括
-`/auth/login`、`/auth/resetPwd`、`/auth/getSmsCode`、`/dictionary/listByCodes`、
-`/urp/user/getCurrentPermissionScope`、`/api/v1/policy`、`/api/v1/quote`…
-全是真实的前端接口。
-
-**根因**：这是 RG-BUG-018 引入的**破坏性删除**造成的。hs.zsins 是 SPA，
-任何不存在的路径都返回同一个 `index.html`，于是探针如实判成：
-
-```
-/api/v1/policy      → uniform（5 个路径返回相同响应体，壳页/fallback）
-/auth/login         → matches not-found baseline
-/dictionary/listByCodes → matches not-found baseline
-```
-
-探针的**判断没错** —— 这些路径在 `hs.zsins.com` 这个主机上确实不存在。
-但它们真正的后端在另外 28 个 `zsins-property-*-ui.hs.{dev,sit,uat,}.zsins.com`
-主机上。RG-BUG-018 把"本主机没有"直接当成"不是接口"然后删除，
-**信息被销毁了，这不是降噪**。
-
-**修复**：把剔除改成**分离**——
-- `report.endpoints` 仍只算通过验证的路径（接口数不虚高）
-- 壳页路径移入新的 `report.endpoints_catch_all`，**一条都不丢**
-- HTML 报告新增「壳页路径 N」卡片和独立章节，注明"可能挂在其他主机上的真实接口，
-  请结合外部主机证据人工确认"
-
-**校验方式（关键）**：断言 `kept + catch_all == 原清单`，测试里写死这条不变式，
-防止以后再把"过滤"实现成"删除"。
-
-**三站复测对账（业务接口零丢失）**：
-
-| 站点 | 基线 | 现在 | 差额去向 |
-|---|---|---|---|
-| hs.zsins | 97 | 8 接口 + 60 壳页保留 | 28 条跨域主机（已归 `external_evidence`）+ 1 条 `app.ts` 源码 |
-| seepln | 99 | 58 | 41 条全是 select2 插件选项名 `/js/global_assets/…` 与 `/`、`/css`、`/js` |
-| audit.zsins | — | 349 接口 + 97 壳页保留 | 无损失，349/349 带 `/api` 前缀 |
 
 > 三条缺陷全部来自**第四个验证站点（UmiJS 压缩单文件靶站）**。
 > 在宏景、seepln 上一条都看不出来 —— 又一个"只在一个目标上调通"的例子。

@@ -151,7 +151,7 @@ wheel 内置：
 ## 开发
 
 ```bash
-pytest                    # 346 个用例（v1.3.6，345 passed + 1 skipped）
+pytest                    # 346 个用例（v1.3.7，345 passed + 1 skipped）
 rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ```
 
