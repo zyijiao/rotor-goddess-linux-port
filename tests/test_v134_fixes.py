@@ -375,6 +375,8 @@ def test_report_carries_tool_version() -> None:
     report = ScanReport(target="http://x.test/", started_utc="2026-10-21T00:00:00")
     assert "tool_version" in report.to_dict()
     scanner = Scanner(Options(threads=1), {}, {})
-    # 版本号每轮都会前进，这里只校验"报告带的是当前版本"，不钉死具体号
+    # 版本号每轮都会前进，这里只校验"报告带的是当前版本"，不钉死具体号。
+    # 注意：必须按数字元组比较 —— 字符串比较下 "1.3.10" < "1.3.4"（第 4 位 '1' < '4'），
+    # 版本号一进两位小数就会假失败。1.3.10 是第一次踩到。
     assert __version__.count(".") == 2
-    assert __version__ >= "1.3.4"
+    assert tuple(int(part) for part in __version__.split(".")) >= (1, 3, 4)

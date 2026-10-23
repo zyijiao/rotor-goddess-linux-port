@@ -121,6 +121,41 @@ def _encoding_alias(declared: str) -> str:
 MAX_REQUEST_RETRIES = 2
 MAX_DYNAMIC_SCRIPT_BYTES = 8 * 1024 * 1024
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+
+def browser_executable_candidates() -> list[str]:
+    """Playwright 该用哪个浏览器可执行文件 —— 兜底候选路径（RG-BUG-024）。
+
+    发行版打包的 `python3-playwright`（Kali/Debian）会把默认路径解析到一个**不存在的
+    系统目录**（如 `/usr/lib/firefox/firefox/firefox`），而浏览器其实装在
+    `~/.cache/ms-playwright/firefox-<build>/firefox/firefox`。此时 `--dynamic`
+    会整个失败，扫描只能退化成静态抓取。
+
+    这里按「环境变量 → 用户缓存 → 系统 firefox」的顺序给出候选，调用方在 launch 失败时
+    拿第一个存在的路径重试一次。
+    """
+    roots: list[str] = []
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if env_path:
+        roots.append(env_path)
+    roots.append(str(Path.home() / ".cache" / "ms-playwright"))
+    found: list[str] = []
+    for root in roots:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        for candidate in sorted(base.glob("firefox-*/firefox/firefox"), reverse=True):
+            if candidate.is_file():
+                found.append(str(candidate))
+    for system in (
+        "/usr/lib/firefox-esr/firefox-esr",
+        "/usr/bin/firefox-esr",
+        "/usr/bin/firefox",
+    ):
+        if Path(system).is_file():
+            found.append(system)
+    return found
+
 CACHE_BUSTER_RE = re.compile(r"(?i)[?&](?:s_cache|_t|v|timestamp|ver|rand|rnd|t|nocache|_)=\d+")
 # RG-BUG-009：后抓页面（发现阶段之后才抓的那批）里新出现的接口，单独给一个小预算补测。
 # 值刻意小：这一轮是查漏，不是第二轮全量扫描。
@@ -289,6 +324,10 @@ class Scanner:
         self.settings = settings
         self._local = threading.local()
         self._inline_script_urls: set[str] = set()
+        # RG-BUG-023：跟随重定向掉进不可达端口时（站点把一切未知路径 302 到
+        # http://host:80，而该端口不回包），一次 connect 超时就足以学到这件事；
+        # 之后所有候选探测都不再跟随跳转，否则每个候选都要白等一个超时。
+        self._redirect_unreachable = threading.Event()
         self._filtered_statuses = self._numeric_filter("状态码过滤")
         self._filtered_lengths = self._numeric_filter("长度过滤")
         self._forbidden_suffixes = [
@@ -487,6 +526,11 @@ class Scanner:
             self._stat("requests")
             if attempt:
                 self._stat("retries")
+            if allow_redirects and self._redirect_unreachable.is_set():
+                # RG-BUG-023：本目标已经证明「跟随跳转必掉进不可达端口」，后续不再跟随。
+                # 302 状态码与 Location 依然留在响应里（_probe_value_once 照旧读得到），
+                # 所以证据不丢，只是不再为一个必然失败的 connect 反复付超时学费。
+                allow_redirects = False
             try:
                 if method == "POST":
                     response = self._session().post(
@@ -527,6 +571,19 @@ class Scanner:
                 lowered = last_error.lower()
                 if "reset" in lowered or "econnreset" in lowered or "connection aborted" in lowered:
                     self._stat("connection_resets")
+                if isinstance(exc, requests.ConnectTimeout) and allow_redirects:
+                    # RG-BUG-023：跳到不可达端口导致的连接超时**不是瞬时故障**，重试只会
+                    # 再吃满一个超时（实测 28 个 SOAP 根路径 + 300 个候选路径时把扫描
+                    # 拖到 20 分钟以上）。立刻记住"本目标跟随跳转不可行"并转 no-follow
+                    # 抢救 3xx + Location，之后的候选直接不跟随。
+                    self._redirect_unreachable.set()
+                    salvaged, salvaged_error, salvaged_attempts = self._request_no_follow(url)
+                    if salvaged is not None:
+                        self._stat("redirect_unreachable")
+                        return salvaged, "", attempts + salvaged_attempts
+                    if salvaged_error:
+                        last_error = f"{last_error} | no-follow: {salvaged_error}"
+                    break
                 if attempt >= MAX_REQUEST_RETRIES:
                     # RG-BUG-008：跟着重定向跳到不可达目标（例：301 → http://host:1080/x）
                     # 时会连接失败。这时不能再把整个请求当传输错误丢掉——**3xx 本身就是
@@ -568,19 +625,19 @@ class Scanner:
             return None, "", 1
         return response, "", 1
 
-    def _fetch(self, url: str) -> tuple[PageResult, str]:
+    def _fetch(self, url: str, allow_redirects: bool = True) -> tuple[PageResult, str]:
         if self.options.sleep:
             time.sleep(self.options.sleep)
         for attempt in range(MAX_REQUEST_RETRIES + 1):
-            page, body = self._fetch_once(url)
+            page, body = self._fetch_once(url, allow_redirects=allow_redirects)
             if not page.error or attempt >= MAX_REQUEST_RETRIES:
                 return page, body
             time.sleep(0.25 * (2**attempt))
         return page, body
 
-    def _fetch_once(self, url: str) -> tuple[PageResult, str]:
+    def _fetch_once(self, url: str, allow_redirects: bool = True) -> tuple[PageResult, str]:
         page = PageResult(url=url)
-        response, request_error, attempts = self._request_get(url)
+        response, request_error, attempts = self._request_get(url, allow_redirects=allow_redirects)
         page.attempts = attempts
         if request_error:
             page.error = request_error
@@ -1363,7 +1420,15 @@ class Scanner:
 
         routes: list[RuntimeRoute] = []
         with sync_playwright() as playwright:
-            browser = playwright.firefox.launch(**launch_options)
+            try:
+                browser = playwright.firefox.launch(**launch_options)
+            except Exception:
+                # RG-BUG-024：默认路径找不到浏览器时，按已知位置兜底重试一次
+                fallback = browser_executable_candidates()
+                if not fallback:
+                    raise
+                launch_options["executable_path"] = fallback[0]
+                browser = playwright.firefox.launch(**launch_options)
             context = browser.new_context(
                 extra_http_headers=self.headers,
                 ignore_https_errors=not self.options.verify_tls,
@@ -1730,7 +1795,12 @@ class Scanner:
                 return ""
             fetched.add(url)
             try:
-                page, body = self._fetch(url)
+                # RG-BUG-023：SOAP 根路径探测**不跟随重定向**。这里只需要判「该路径是不是
+                # 服务列举页 / WSDL 本身」，跟到 302 的落点（登录页）没有任何信息量；
+                # 而当站点把所有未知路径 302 到 http://host:80 这类黑洞端口时，每次跟随
+                # 要吃满一个 connect 超时 × MAX_REQUEST_RETRIES —— 实测 28 个根路径候选
+                # 让整趟扫描卡住 20 分钟以上，且重定向链的响应体不关会留下 CLOSE-WAIT。
+                page, body = self._fetch(url, allow_redirects=False)
             except Exception as exc:
                 report.errors.append(f"soap probe: {type(exc).__name__}: {exc}")
                 return ""

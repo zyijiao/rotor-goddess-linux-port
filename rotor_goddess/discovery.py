@@ -1376,7 +1376,11 @@ def fetch_robots_paths(
     paths: list[str] = []
     sitemaps: list[str] = []
     try:
-        response = session.get(robots_url, timeout=timeout, verify=verify_tls)
+        # RG-BUG-023：robots.txt 只要 302 就说明「这个文件不存在」，跟随跳转到登录页
+        # 既拿不到内容，还会在「站点把一切 302 到黑洞端口」时白等一个 connect 超时。
+        response = session.get(
+            robots_url, timeout=timeout, verify=verify_tls, allow_redirects=False
+        )
         if response.status_code != 200:
             return paths, sitemaps
         for raw_line in response.text.splitlines():
@@ -1410,7 +1414,10 @@ def fetch_sitemap_paths(
         url = queue.pop(0)
         processed += 1
         try:
-            response = session.get(url, timeout=timeout, verify=verify_tls)
+            # RG-BUG-023：同 robots.txt —— 非 200 即视为没有该 sitemap，不跟随跳转
+            response = session.get(
+                url, timeout=timeout, verify=verify_tls, allow_redirects=False
+            )
             if response.status_code != 200:
                 continue
             for match in loc_re.finditer(response.text):

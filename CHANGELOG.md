@@ -44,6 +44,20 @@
 
 ---
 
+## [1.3.10] — 2026-10-23
+
+### RG-BUG-023/024 扫描被"302→黑洞端口"拖死 + `--dynamic` 找不到浏览器
+
+- **现象**（aml.zsins.com）：17 分钟零产物，py-spy 三次抓栈全停在 `sock.connect`，CPU 0、12 个 socket 卡 `CLOSE-WAIT`。
+  根因是该站点把一切未知路径 302 到 `http://…:80`（80 端口不回包），而代码**跟随跳转后按 15s 超时 × 重试 3 次**：
+  SOAP 根路径 28 个 ≈ 21 分钟，发现阶段 300 个候选 ≈ 22 分钟，robots/sitemap 再 ≈ 90 秒。
+- **修法**：① `_probe_soap` 取页不跟随重定向（只需判"是不是服务列举页/WSDL"）；
+  ② `ConnectTimeout` 视为终局错误不再重试，并置 `_redirect_unreachable`，之后全站候选不再跟随
+  —— **302 + Location 证据照旧保留**（`redirect_chain` 的取证价值未动）；③ robots/sitemap 非 200 即视为不存在。
+- **`--dynamic` 复活**：发行版 playwright 默认路径指向不存在的 `/usr/lib/firefox/firefox/firefox`，
+  新增 `browser_executable_candidates()`（`PLAYWRIGHT_BROWSERS_PATH` → `~/.cache/ms-playwright` → 系统 firefox）兜底重试。
+- **验证**：同一命令 **17 分钟零产物 → 2 分钟**跑完，产出 16 页 / 29 接口 / 3 发现；`tests/test_v1310_scan_stall.py` 7 条回归，全量 400 passed / 1 skipped。
+
 ## [1.3.9] — 2026-10-23
 
 ### RG-TODO-002 发现侧信噪比：53 条发现里 44 条是库代码噪声
