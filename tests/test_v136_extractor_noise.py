@@ -226,7 +226,13 @@ def _report_with(urls, candidates):
     return report
 
 
-def test_catch_all_paths_are_dropped_from_endpoint_list() -> None:
+def test_catch_all_paths_are_split_out_not_destroyed() -> None:
+    """RG-BUG-021：壳页路径从接口数里排除，但**必须保留**，不能销毁。
+
+    hs.zsins.com 是 SPA，任何不存在的路径都返回同一个 index.html，于是
+    `/auth/login` 这类真实前端接口被探针判成 "matches not-found baseline"。
+    早期实现直接删除 → 97 条接口掉到 8 条，真接口和噪声一起没了。
+    """
     from rotor_goddess.scanner import Scanner
 
     report = _report_with(
@@ -237,12 +243,15 @@ def test_catch_all_paths_are_dropped_from_endpoint_list() -> None:
             _candidate("https://t.example/sys/b", probed=True, accepted=False, uniform=True),
         ],
     )
-    kept = Scanner._drop_catch_all_endpoints(report)
+    kept, catch_all = Scanner._split_catch_all_endpoints(report)
     assert kept == ["https://t.example/api/real"]
+    assert catch_all == ["https://t.example/sys/a", "https://t.example/sys/b"]
+    # 关键约束：一条都不能凭空消失
+    assert sorted(kept + catch_all) == sorted(report.endpoints)
 
 
 def test_auth_walled_and_method_rejected_endpoints_are_kept() -> None:
-    """401/403/405 说明路径真实存在，不能当兜底页删掉。"""
+    """401/403/405 说明路径真实存在，不能当兜底页剔除。"""
     from rotor_goddess.scanner import Scanner
 
     report = _report_with(
@@ -253,8 +262,9 @@ def test_auth_walled_and_method_rejected_endpoints_are_kept() -> None:
             _candidate("https://t.example/sys/c", probed=False, accepted=False),
         ],
     )
-    kept = Scanner._drop_catch_all_endpoints(report)
+    kept, catch_all = Scanner._split_catch_all_endpoints(report)
     assert kept == ["https://t.example/sys/a", "https://t.example/sys/b", "https://t.example/sys/c"]
+    assert catch_all == []
 
 
 def test_unprobed_endpoints_are_never_dropped() -> None:
@@ -264,7 +274,9 @@ def test_unprobed_endpoints_are_never_dropped() -> None:
         ["https://t.example/sys/x"],
         [_candidate("https://t.example/sys/x", probed=False, accepted=False)],
     )
-    assert Scanner._drop_catch_all_endpoints(report) == ["https://t.example/sys/x"]
+    kept, catch_all = Scanner._split_catch_all_endpoints(report)
+    assert kept == ["https://t.example/sys/x"]
+    assert catch_all == []
 
 
 # ===== RG-BUG-019：站点根一级静态目录不是接口 =====

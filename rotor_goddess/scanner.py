@@ -1874,7 +1874,7 @@ class Scanner:
         return result
 
     @staticmethod
-    def _drop_catch_all_endpoints(report: ScanReport) -> list[str]:
+    def _split_catch_all_endpoints(report: ScanReport) -> tuple[list[str], list[str]]:
         """RG-BUG-018：剔除已探明是「兜底页/壳页」的路径。
 
         探针阶段其实已经把这类路径判为 rejected（证据是「响应与 not-found 基线同摘要」），
@@ -1899,8 +1899,10 @@ class Scanner:
             if not candidate.accepted and (candidate.error or "").strip() == "matches not-found baseline":
                 catch_all.add(_url_identity(candidate.url))
         if not catch_all:
-            return report.endpoints
-        return [url for url in report.endpoints if _url_identity(url) not in catch_all]
+            return report.endpoints, []
+        kept = [url for url in report.endpoints if _url_identity(url) not in catch_all]
+        dropped = [url for url in report.endpoints if _url_identity(url) in catch_all]
+        return kept, dropped
 
     @staticmethod
     def _filter_vendor_endpoints(report: ScanReport) -> list[str]:
@@ -2192,8 +2194,9 @@ class Scanner:
             stripped = _strip_cache_buster(url)
             endpoint_urls.setdefault(_url_identity(stripped), stripped)
         report.endpoints = sorted(endpoint_urls.values())
-        # RG-BUG-018：已探明是兜底页的路径不能继续算作接口
-        report.endpoints = self._drop_catch_all_endpoints(report)
+        # RG-BUG-018 / RG-BUG-021：已探明是兜底页的路径不再计入接口数，
+        # 但**保留在 endpoints_catch_all 里**，避免把挂在别的主机上的真接口一并销毁。
+        report.endpoints, report.endpoints_catch_all = self._split_catch_all_endpoints(report)
         # 先构建证据，再按证据来源过滤：vendor bundle 的宽泛串不进接口清单
         self._finalize_endpoint_evidence(report)
         report.endpoints = self._filter_vendor_endpoints(report)

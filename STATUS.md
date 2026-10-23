@@ -33,6 +33,8 @@ v1.3.3 修掉第二个站点的全部缺陷（见第二节 二 B），v1.3.2 修
 
 | **RG-BUG-020** | 15 条 `/mock/api/*`、`/mock/vxe/*` 与 `mce_host` 被当成接口 | `NON_API_ROOT_SEGMENTS` 纳入 mock 系列；`_is_noise_endpoint()` 增加根路径判定 | ✅ |
 
+| **RG-BUG-021** | 壳页剔除会销毁真实接口（hs.zsins 97 → 8，丢的全是 `/auth/login` 这类真接口） | 剔除改为**分离**：壳页路径移入 `endpoints_catch_all`，不计入接口数但一条不丢；测试断言 `kept + catch_all == 原清单` | ✅ |
+
 **实测**：audit.zsins.com **1101 → 349**（降幅 68%，源码/静态/mock 残留 0 条），
 **349/349 全部带 `/api` 前缀**（覆盖率 100%），抽样 14 条复核 0 条 SPA 假路径。
 **346 用例：345 passed, 1 skipped。**

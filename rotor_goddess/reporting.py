@@ -119,6 +119,19 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
             "<div class='card' style='border:2px solid #f59e0b'>🛡️ WAF/防护指纹："
             f"<code>{html.escape(', '.join(report.waf))}</code></div>"
         )
+    # RG-BUG-021：探针判为壳页的路径。不计入接口数，但必须让人看得到 ——
+    # SPA 站点的真接口常挂在别的主机上，直接删掉等于把线索销毁。
+    catch_all_rows = "\n".join(
+        f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.endpoints_catch_all
+    )
+    catch_all_section = (
+        "<h2>壳页/兜底页路径（RG-BUG-021，不计入接口数但保留线索）</h2>"
+        "<p>这些路径在目标主机上返回的是 SPA 首页或统一兜底响应，"
+        "可能是挂在其他主机上的真实接口，请结合外部主机证据人工确认。</p>"
+        f"<table><thead><tr><th>URL</th></tr></thead><tbody>{catch_all_rows}</tbody></table>"
+        if report.endpoints_catch_all
+        else ""
+    )
     external_rows = "\n".join(
         f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.external_evidence
     )
@@ -134,6 +147,11 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
     api_base_cards = "".join(
         f"<div class='card'>API 基址 {html.escape(base)}</div>" for base in report.api_bases
     )
+    catch_all_card = (
+        f"<div class='card'>壳页路径 {len(report.endpoints_catch_all)}</div>"
+        if report.endpoints_catch_all
+        else ""
+    )
     document = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Rotor Goddess Linux Report</title>
 <style>
@@ -147,8 +165,8 @@ code{{white-space:pre-wrap;word-break:break-all}} .summary{{display:flex;gap:1re
 <p>目标：<code>{html.escape(report.target)}</code>{f" ｜ 工具版本：<code>{html.escape(report.tool_version)}</code>" if report.tool_version else ""} ｜ 开始：{html.escape(report.started_utc)}{f" ｜ 结束：{html.escape(report.finished_utc)}" if report.finished_utc else ""}</p>
 {status_card}
 {waf_card}
-<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div><div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
-<h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
+<div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div>{catch_all_card}<div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
+{catch_all_section}<h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
 <h2>异域 baseURL 关联证据（RG-COMPOSE-003，仅串联不扫描）</h2><table><thead><tr><th>关联</th></tr></thead><tbody>{external_api_rows}</tbody></table>
 <h2>威胁匹配</h2><table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>说明</th></tr></thead><tbody>{findings}</tbody></table>
 <h2>路径发现候选</h2><p><small>「不确定」列标 YES 表示该候选的 404 不能证明接口不存在（路径/方法未获运行时确认，RG-BUG-005）。<br>
