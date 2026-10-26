@@ -12,7 +12,8 @@
 1.3.0 → 1.3.1 → … → 1.3.10 → 1.4.0 → 1.4.1 → … → 1.4.10 → 1.5.0
 ```
 
-- `z` 在次版本内递增到 `10` 后进位到新次版本；纯文档整理不占号（`1.3.0` 例外，它是结构重构里程碑）
+- `z` 在次版本内递增到 `10` 后进位到新次版本；
+  **允许跳段**：本次 1.3.10 → 1.5.0，因为 1.4.x 没有任何改动，硬占号只会制造空版；纯文档整理不占号（`1.3.0` 例外，它是结构重构里程碑）
 - 改版本号**必须同时改两处**，否则 `--version` 与 tag 对不上：
   `pyproject.toml` → `version`，`rotor_goddess/__init__.py` → `__version__`（CLI 读后者）
 - 历史 PEP 440 风格 `1.2.6.postN`，`post12 < 1.3.0`，升级路径正常
@@ -34,13 +35,89 @@
 | 1.3.6 | ✅ | ✅ `47308ca`（补打） | ❌ 无 Release | 有 tag 没发版，wheel 也没留；需要装请用 1.3.9 |
 | 1.3.7 | ✅ | ✅ `5d26e3b` | ✅ | |
 | 1.3.8 | ✅ | ❌ | ❌ | 外域证据降噪，未单独发版（内容并入 1.3.9） |
-| 1.3.9 | ✅ | ✅ `27bab6d` | ✅ **Latest** | 发现侧信噪比 + wheel 短名 |
+| 1.3.9 | ✅ | ✅ `27bab6d` | ✅ | 发现侧信噪比 + wheel 短名 |
+| 1.3.10 | ✅ | ❌ | ❌ | 302 黑洞拖死 + `--dynamic` 浏览器兜底（提交 `d28ebff`，**未推未发版**） |
+| 1.4.x | ❌ 跳过 | ❌ | ❌ | 无改动，不占号（版本规则允许跳段；见下方说明） |
+| 1.5.0 | ✅ | ❌ | ❌ | 报告可信度五连（**未推未发版**） |
 
 > 教训 1：CHANGELOG 里写了版本号，代码里却没这个版本号 —— 这样的版本永远打不了 tag，
 > 后来的人也无法从 `git log` 定位「这一版到底改了哪些文件」。**版本号必须与 `__init__.py` 同步落地。**
 >
 > 教训 2：**tag ≠ Release**。发版是 `commit → tag → push → gh release create`（带 wheel 附件），
 > 少最后一步，用户看到的"最新版"就还是上一版。
+
+---
+
+## [1.5.0] — 2026-10-26
+
+> 来源：contract / inskb / cmp / aikefu / 10.28.0.37 五个站点的实测问题清单
+> （`/home/kali/recon/TOOL-ISSUES.md`）。这一版只改"报告可信度"，不加新探测能力。
+
+### RG-SCRIPT-001 脚本资产阶段可无限拖长（"`--discover` 卡死"的真因）
+
+- **现象**：aikefu 加 `--discover` 两次跑到 **13 / 12 分钟**仍无产物，CPU 在烧、`ss` 却无连接。
+- **真因**（faulthandler 每 25s 采样）：**不是发现阶段**，是 `_scan_script_assets` 的 `as_completed`。
+  8s 超时 × 3 次重试 × 批次数 × `--scan` 轮次 的乘算：单个卡死脚本 ≈ 25s，150 脚本 / 12 线程 ≈ 5 分钟起。
+  我最初把它记成"发现阶段空转"，是错的 —— 采样才定位到真位置。
+- **修法**：① 批量抓脚本 **不重试**（`_fetch(..., retries=0)`，重试救不了抓不到的静态文件）；
+  ② 新增 `--script-time-budget`（默认 180s）阶段总预算，批超时 = **剩余预算**；
+  ③ 预算耗尽写进 `errors`，带着已有结果继续。
+- **踩坑**：批超时一开始按"固定 16s / 32s"拍，反而把**正常但慢**的响应整批丢掉 ——
+  aikefu 229 JS → 只剩 7 个页面、435 → **3 接口**。因为 `_adaptive_workers` 在该站因连接重置降到 4 并发，
+  12 个资产的批要跑 3 轮 × 8s。改成"剩余预算"后完全对齐基线。
+
+### RG-FIND-010 `des_usage` 把库文件 JSDoc 当业务加密
+
+- **现象**（10.28.0.37）：`/js/des/crypto-js.js` 报 6 条 `des_usage`，**6/6 全误报** ——
+  命中全在 `@example` 注释里（`* var c = CryptoJS.AES.encrypt(...)`）。
+- **修法**：① 匹配前做**注释感知**（`_js_comment_ranges` 状态机跳过字符串/块注释/行注释），
+  注释内命中直接跳过；② 加密库文件（crypto-js / aes.js / jsencrypt / sjcl …）里的真实命中
+  **降级为低信号**而不是删除（`signal_reason` 写明"crypto library file"）。
+- **注意**：`source_map` **不能**做注释过滤 —— `//# sourceMappingURL=` 本身就是注释指令，
+  过滤等于废掉这条规则（改坏过一次，被 `test_v139_vendor_noise` 抓住）。
+- **验证**：10.28.0.37 `des_usage` 6 → **0**；aikefu 真实调用点仍为 medium/strong。
+
+### RG-FIND-011 同一条问题被按"正则命中次数"重复上报
+
+- **现象**：aikefu 同文件 6 种 CryptoJS 写法 = 6 条发现；inskb 4 个内网 IP 也各占一条。
+  前者是**一个问题**，后者是**四条独立信息** —— 旧的 `(kind, url, evidence)` 去重把两者混为一谈。
+- **修法**：`merge_findings()` 按 kind 语义分治：带取值的 kind（internal_ip / secret_assignment /
+  jwt / cloud_access_key …）key 含 evidence，**永不合并**；形态型 kind 只按 `(kind, url)` 合并，
+  次数记进新增的 `Finding.occurrences`，证据片段并进 `evidence`。
+- **验证**：aikefu 发现数 10 → **4**（3 个问题），接口数 435 不变。
+
+### RG-CATCH-003 3xx 与"兜底页"混为一谈
+
+- **现象**（10.28.0.37）：22 条 `/modules/*` 全是 302 跳 `/login`、空 body，根页面同形态，
+  于是被归入 `endpoints_catch_all`，报告只写"壳页/兜底页"，掩盖了"这是重定向型兜底、且前缀猜错"。
+- **修法**：3xx 只有在 `uniform`（同摘要/同 Location ≥3 次）时才算兜底；
+  各自跳向不同地址的 3xx 是**真重定向**，留在接口清单。
+  "`body` 等于 not-found 基线"这条判定**对 3xx 停用**（空 == 空 会制造假匹配）。
+  同时补上**互斥不变式**：同一 URL 不允许同时出现在 `endpoints` 与 `endpoints_catch_all`。
+
+### RG-FIND-012 认得出路径，认不出含义
+
+- **现象**：cmp 的 `/wls-wsat/CoordinatorPortType` 被**正确收录**，发现数却是 0 ——
+  工具知道"这是个接口"，不知道"这是 CVE-2017-10271 的入口"。
+- **修法**：新增 `KNOWN_RISK_PATHS`（wls-wsat / bea_wls_internal / actuator(敏感+泛化) /
+  druid / swagger·api-docs / jolokia / tomcat manager / .git·.svn / h2-console / nacos），
+  只对**有状态证据**的 URL 报告（探针 2xx–3xx 或确实抓到过页面），不给 404 路径瞎报。
+- **Shiro-550**：被动检测几乎不可能触发（服务端只对**无效 rememberMe** 回 `deleteMe`），
+  因此新增一次性主动指纹：单条 GET + 120 字符无效 cookie、**不跟随跳转**
+  （跟随会把 302 上的 `Set-Cookie` 丢掉，实测踩过）。定级 medium，detail 明写"未验证可利用性"。
+
+### 其它
+
+- `endpoints` 过滤客户端本地地址（`127.0.0.1` / `localhost` / `0.0.0.0`），
+  前端 JS 里的本机 agent 地址不再算目标接口（contract 实测混入 3 条）；目标是本机时不启用该过滤。
+- 新增 `tests/test_v150_features.py` 18 条回归。
+
+### 验证
+
+- 单测：**419 passed**（含新增 18 条）。
+- aikefu 对齐基线：**9 页 / 229 JS / 435 接口 / 0 错误 / 46s**（v1.3.10 为 9 / 229 / 435 / 43s），
+  发现数 10 → 4。
+- 10.28.0.37：`des_usage` **6 → 0**；`shiro_rememberme` 由工具自动产出。
 
 ---
 

@@ -77,6 +77,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--discover-max-candidates", type=int, default=300)
     result.add_argument("--discover-max-probes", type=int, default=150)
     result.add_argument(
+        "--script-time-budget",
+        type=float,
+        default=180.0,
+        help="seconds allowed for the JS-asset phase; on expiry the scan continues with what it has",
+    )
+    result.add_argument(
         "--probe-post",
         action="store_true",
         help="allow empty-body POST probes for POST-only APIs (default: never send non-idempotent requests)",
@@ -153,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
             max_pages=max(1, args.max_pages),
             max_scripts=max(1, args.max_scripts),
             script_depth=max(0, args.script_depth),
+            script_time_budget=max(5.0, float(args.script_time_budget)),
             allow_external=args.allow_external,
             active=args.active,
             dynamic=args.dynamic or enabled(settings, "动态扫描"),

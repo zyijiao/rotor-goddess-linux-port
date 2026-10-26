@@ -15,6 +15,9 @@ class Options:
     max_pages: int = 300
     max_scripts: int = 300
     script_depth: int = 3
+    # RG-1.5.0：脚本资产阶段总预算（秒）。到点就带着已有结果继续，
+    # 避免「8s 超时 × 重试 × 批次数 × 扫描轮次」把一个站点拖到十几分钟。
+    script_time_budget: float = 180.0
     allow_external: bool = False
     active: bool = False
     dynamic: bool = False
@@ -117,6 +120,12 @@ class Finding:
     # （压缩代码碎片、库保留字、裸路径），不进主发现列表但**不销毁**。
     signal: str = "strong"
     signal_reason: str = ""
+    # RG-1.5.0：同一 (kind, url) 的重复命中合并成一条，此处记录原始命中次数。
+    # 「同文件里 AES.encrypt / AES.decrypt / DES.encrypt … 六种写法」是**一个**发现，
+    # 而不是六个；报告里的“发现数”必须反映问题个数，不是正则命中个数。
+    # 注意：带具体取值的 kind（internal_ip / secret_assignment / jwt …）**不合并** ——
+    # 同一文件里的 4 个不同内网 IP 是 4 条独立信息，合并会丢证据。
+    occurrences: int = 1
 
 
 @dataclass(slots=True)

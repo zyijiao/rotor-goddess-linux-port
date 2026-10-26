@@ -382,10 +382,109 @@ def weak_signal_reason(kind: str, url: str, evidence: str) -> str:
     return ""
 
 
+# ===== RG-1.5.0：注释感知 =====
+# 靶站实测（10.28.0.37）：整片 `des_usage` 误报来自 **CryptoJS 库文件的 JSDoc `@example` 注释**：
+#     * @example
+#     *     var ciphertext = CryptoJS.AES.encrypt(message, key, cfg);
+# 这是**文档**，不是业务在用加密。aikefu 的同一条规则命中的是真实调用点
+# （`var decrypt = CryptoJS.AES.decrypt(word, key, {...})`），必须保留。
+# 结论：修法不能是"文件名黑名单"，而是**区分注释与代码** —— 这样两边都对。
+# 注意 `source_map` **不在此列**：`//# sourceMappingURL=app.js.map` 本身就是注释指令，
+# 过滤注释等于把这条规则废掉（v1.5.0 改坏过一次，被 test_v139_vendor_noise 抓住）。
+COMMENT_SENSITIVE_KINDS = frozenset(
+    {"des_usage", "login_surface", "upload_surface", "sql_error", "bucket_surface"}
+)
+
+
+def _js_comment_ranges(text: str) -> list[tuple[int, int]]:
+    """返回 JS/TS 文本里 `/* */` 与 `//` 注释的区间（忽略字符串字面量内的 `//`）。
+
+    只需要"命中点是否落在注释里"，所以不必做成完整词法器：
+    用状态机跳过 '..' ".." `..` 三类字符串，其余位置识别注释。
+    O(n)，2.3MB 文件实测 < 30ms。
+    """
+    ranges: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "*":
+                end = text.find("*/", i + 2)
+                end = n if end < 0 else end + 2
+                ranges.append((i, end))
+                i = end
+                continue
+            if nxt == "/":
+                # `http://` 里的 `//` 不是注释：前一个非空字符是 ':' 时跳过
+                j = i - 1
+                while j >= 0 and text[j] in " \t":
+                    j -= 1
+                if not (j >= 0 and text[j] == ":"):
+                    end = text.find("\n", i + 2)
+                    end = n if end < 0 else end
+                    ranges.append((i, end))
+                    i = end
+                    continue
+        elif ch in "\"'`":
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                if quote != "`" and text[i] == "\n":
+                    break
+                i += 1
+            continue
+        i += 1
+    return ranges
+
+
+def _pos_in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
+    lo, hi = 0, len(ranges) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        start, end = ranges[mid]
+        if pos < start:
+            hi = mid - 1
+        elif pos >= end:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+
+# 常见加密库文件名。命中的文件里出现的 `CryptoJS.AES.encrypt` 是**库自己的 API 定义**，
+# 不代表站点在用加密 —— 降级为低信号（不删除，人工仍可复查）。
+CRYPTO_LIB_HINT_RE = re.compile(
+    r"(?i)(?:crypto-?js|cryptojs|jsencrypt|sjcl|forge(?:-min)?|sm-?crypto"
+    r"|(?:aes|des|tripledes|md5|sha1|sha256|sha512|hmac|pbkdf2|base64)(?:[.\-_]min)?"
+    r"|jsrsasign|node-rsa|tweetnacl|nacl)(?:[.\-_][\w.\-]*)?\.js$"
+)
+
+
+def _is_crypto_library(url: str) -> bool:
+    path = (urlsplit(url).path or "").lower()
+    return bool(CRYPTO_LIB_HINT_RE.search(path))
+
+
 def match_threats(url: str, text: str) -> list[Finding]:
     findings = _private_key_findings(url, text)
+    comment_ranges: list[tuple[int, int]] | None = None
     for rule in RULES:
         for match in rule.pattern.finditer(text):
+            # RG-1.5.0：文档/注释里的写法不是用法。
+            # `@example  var c = CryptoJS.AES.encrypt(...)` 是 README 级别的说明。
+            if rule.kind in COMMENT_SENSITIVE_KINDS:
+                if comment_ranges is None:
+                    comment_ranges = _js_comment_ranges(text)
+                if _pos_in_ranges(match.start(), comment_ranges):
+                    continue
             # hardcoded_crypto_key 降噪：对象字面量属性位置（key:"xxx"）排除，
             # 除非匹配文本内含 CryptoJS.enc.Utf8.parse(...)（真实加解密用法）
             if rule.kind == "hardcoded_crypto_key":
@@ -404,6 +503,10 @@ def match_threats(url: str, text: str) -> list[Finding]:
                 # RG-BUG-013：vendor bundle 的形态型 finding，整条不报
                 continue
             reason = weak_signal_reason(rule.kind, url, evidence)
+            # RG-1.5.0：加密库文件里的 `CryptoJS.AES.encrypt` 是**库的 API 定义**，
+            # 不是业务在加密。降为低信号（保留证据，不删除）。
+            if rule.kind == "des_usage" and not reason and _is_crypto_library(url):
+                reason = "crypto library file: 命中位于加密库自身，非业务加密用法"
             findings.append(
                 Finding(
                     rule.kind,
@@ -536,3 +639,120 @@ def detect_waf(headers: dict[str, str], text: str) -> list[str]:
         if matched:
             hits.append(name)
     return sorted(set(hits))
+
+
+# ===== RG-1.5.0：已知高危路径规则 =====
+# 动机：cmp.zsins.com 扫描把 `/wls-wsat/CoordinatorPortType` **正确收进了接口清单**，
+# 但"发现数"是 0 —— 工具认得出路径，却不认识它意味着什么，要靠人再去判一次。
+# 这一组规则不看响应差异，只看"这个路径本身是否属于已知攻击面"。
+# 为避免噪音，调用方必须用**探针状态**过滤（见 scanner._known_risk_findings）：
+# 只对"已探测且状态是 2xx/3xx"或"确实抓到过页面"的 URL 出报告。
+KNOWN_RISK_PATHS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
+    (
+        re.compile(r"(?i)/wls-wsat/"),
+        "weblogic_wls_wsat",
+        "high",
+        "WebLogic WLS-WSAT 组件暴露：CVE-2017-10271 / CVE-2019-2725 反序列化入口。"
+        "需进一步确认补丁与 WAF 状态；建议直接下线该路径",
+    ),
+    (
+        re.compile(r"(?i)/(?:bea_wls_internal|wls_utc)/"),
+        "weblogic_internal",
+        "medium",
+        "WebLogic 内部路径暴露，常用于探测版本与反序列化面",
+    ),
+    (
+        re.compile(r"(?i)/actuator/(?:env|heapdump|gateway|beans|configprops|mappings)\b"),
+        "actuator_sensitive",
+        "high",
+        "Spring Boot Actuator 敏感端点暴露：环境变量/堆转储可泄露凭据；"
+        "/actuator/gateway 对应 CVE-2022-22947",
+    ),
+    (
+        re.compile(r"(?i)/actuator\b"),
+        "actuator_exposed",
+        "medium",
+        "Spring Boot Actuator 端点暴露，建议确认是否应对外开放",
+    ),
+    (
+        re.compile(r"(?i)/druid/(?:index\.html|login\.html|api\.json|websession)?"),
+        "druid_console",
+        "medium",
+        "Alibaba Druid 监控台暴露，历史上存在未授权访问与 Session 泄露",
+    ),
+    (
+        re.compile(r"(?i)/(?:swagger-ui|swagger-resources|v2/api-docs|v3/api-docs)"),
+        "api_docs_exposed",
+        "low",
+        "接口文档暴露，便于攻击面测绘；部分 Swagger UI 版本存在 DOM XSS",
+    ),
+    (
+        re.compile(r"(?i)/jolokia/"),
+        "jolokia_exposed",
+        "high",
+        "Jolokia JMX 桥暴露，可读取 MBean 并可能触发任意代码执行",
+    ),
+    (
+        re.compile(r"(?i)/manager/(?:html|text)\b"),
+        "tomcat_manager",
+        "high",
+        "Tomcat Manager 暴露，弱口令即可部署 WAR 获取命令执行",
+    ),
+    (
+        re.compile(r"(?i)/\.(?:git|svn|hg)/(?:config|entries|wc\.db|HEAD)"),
+        "vcs_exposed",
+        "high",
+        "版本库元数据暴露，可还原源码与历史凭据",
+    ),
+    (
+        re.compile(r"(?i)/(?:h2-console|console)/"),
+        "admin_console",
+        "medium",
+        "管理/数据库控制台暴露，需确认是否应对外开放",
+    ),
+    (
+        re.compile(r"(?i)/nacos/"),
+        "nacos_exposed",
+        "medium",
+        "Nacos 配置中心暴露，历史上存在未授权访问与默认口令问题",
+    ),
+)
+
+
+def known_path_findings(url: str) -> list[Finding]:
+    """按 URL 形态判定已知高危攻击面（不依赖响应内容）。
+
+    调用方负责用探针状态过滤，避免对 404 路径误报。
+    """
+    results: list[Finding] = []
+    for pattern, kind, severity, detail in KNOWN_RISK_PATHS:
+        if not pattern.search(url):
+            continue
+        # `/actuator/env` 同时命中泛化规则：敏感端点已单独报告时不再重复
+        if kind == "actuator_exposed" and any(f.kind == "actuator_sensitive" for f in results):
+            continue
+        results.append(Finding(kind, severity, url, url, detail))
+    return results
+
+
+SHIRO_REMEMBERME_RE = re.compile(r"(?i)rememberMe\s*=\s*deleteMe")
+
+
+def detect_shiro_rememberme(headers: dict[str, str]) -> Finding | None:
+    """Shiro-550 指纹：未认证时带无效 rememberMe，服务端回 `rememberMe=deleteMe`。
+
+    这只证明**反序列化入口存在**，不证明默认密钥可用（10.28.0.37 实测）。
+    定级 medium，detail 里写清楚"未验证可利用性"，避免被当成已确认 RCE。
+    """
+    cookie = headers.get("set-cookie") or headers.get("Set-Cookie") or ""
+    if not SHIRO_REMEMBERME_RE.search(str(cookie)):
+        return None
+    return Finding(
+        "shiro_rememberme",
+        "medium",
+        "",
+        "Set-Cookie: rememberMe=deleteMe",
+        "Apache Shiro rememberMe 反序列化入口存在（CVE-2016-4437 面）。"
+        "该指纹只证明入口可达，**未验证默认密钥是否可用**；"
+        "需授权后用 URLDNS 等无副作用方式确认，根治应升级 Shiro 或停用 rememberMe",
+    )

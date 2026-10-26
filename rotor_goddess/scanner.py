@@ -71,7 +71,13 @@ from .soap import (
     wsdl_candidates,
     wsdl_urls_from_listing,
 )
-from .threats import detect_waf, fingerprint, match_threats
+from .threats import (
+    detect_shiro_rememberme,
+    detect_waf,
+    fingerprint,
+    known_path_findings,
+    match_threats,
+)
 
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -121,6 +127,65 @@ def _encoding_alias(declared: str) -> str:
 MAX_REQUEST_RETRIES = 2
 MAX_DYNAMIC_SCRIPT_BYTES = 8 * 1024 * 1024
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+# RG-1.5.0：这些 kind 的证据本身**携带取值**，同一 URL 下不同取值是独立信息，
+# 去重时必须保留。其余 kind（des_usage / source_map / login_surface …）在同一个
+# 文件里命中多少次都只算一个问题，合并后记 occurrences。
+VALUE_BEARING_FINDING_KINDS = frozenset(
+    {
+        "internal_ip",
+        "secret_assignment",
+        "hardcoded_crypto_key",
+        "jwt",
+        "cloud_access_key",
+        "private_key",
+    }
+)
+
+# RG-1.5.0：客户端本地地址。前端 JS 里常出现 `http://127.0.0.1:9588/LongListen` 这类
+# 「本机 agent / 调试服务」地址，它不是被扫目标的接口（contract 实测混入 3 条）。
+CLIENT_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]"})
+
+
+def _merge_evidence(existing: str, incoming: str) -> str:
+    """把同一问题的多个证据片段并成一条，去重且限长。"""
+    incoming = (incoming or "").strip()
+    if not incoming:
+        return existing
+    parts = [piece.strip() for piece in existing.split(" | ") if piece.strip()]
+    if incoming in parts:
+        return existing
+    parts.append(incoming)
+    merged = " | ".join(parts)
+    return merged[:240]
+
+
+def merge_findings(findings: list[Finding]) -> list[Finding]:
+    """RG-1.5.0：按 kind 语义合并重复发现，保留首次出现顺序。
+
+    - **带取值的 kind**（`VALUE_BEARING_FINDING_KINDS`）：key 含 evidence，
+      同一文件里 4 个不同内网 IP 保持 4 条（合并就丢证据）。
+    - **形态型 kind**（des_usage / source_map / login_surface …）：key 只含
+      (kind, url)，命中次数记进 `occurrences`，证据片段并进 `evidence`。
+
+    实测依据：aikefu 同文件 6 种 CryptoJS 写法被算成 6 条发现，10.28.0.37 同样；
+    真实问题数只有 1 个。报告里的“发现数”必须反映问题，不是正则命中。
+    """
+    merged: dict[tuple[str, str, str], Finding] = {}
+    order: list[tuple[str, str, str]] = []
+    for finding in findings:
+        if finding.kind in VALUE_BEARING_FINDING_KINDS:
+            key = (finding.kind, finding.url, finding.evidence)
+        else:
+            key = (finding.kind, finding.url, "")
+        previous = merged.get(key)
+        if previous is None:
+            merged[key] = finding
+            order.append(key)
+            continue
+        previous.occurrences += 1
+        previous.evidence = _merge_evidence(previous.evidence, finding.evidence)
+    return [merged[key] for key in order]
 
 
 def browser_executable_candidates() -> list[str]:
@@ -625,12 +690,52 @@ class Scanner:
             return None, "", 1
         return response, "", 1
 
-    def _fetch(self, url: str, allow_redirects: bool = True) -> tuple[PageResult, str]:
+    def _probe_shiro_fingerprint(self, report: ScanReport, target: str) -> None:
+        """带无效 rememberMe 请求一次，看是否回 `rememberMe=deleteMe`。
+
+        只做一次、只发 GET、不改任何状态；失败静默跳过（指纹探测不值得中断扫描）。
+        """
+        try:
+            self._stat("requests")
+            response = self._session().get(
+                target,
+                timeout=min(self.options.timeout, 10.0),
+                verify=self.options.verify_tls,
+                # 不跟随跳转：靶站正是先回 302 + deleteMe 再跳登录页，
+                # 跟随之后 `response.headers` 只剩最终 200 的头，指纹就丢了。
+                allow_redirects=False,
+                stream=True,
+                headers={"Cookie": "rememberMe=" + "x" * 120},
+            )
+        except requests.RequestException:
+            return
+        try:
+            headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
+        finally:
+            response.close()
+        finding = detect_shiro_rememberme(headers)
+        if finding is not None:
+            finding.url = target
+            report.findings.append(finding)
+
+    def _fetch(
+        self,
+        url: str,
+        allow_redirects: bool = True,
+        retries: int | None = None,
+    ) -> tuple[PageResult, str]:
+        """抓取一个 URL。
+
+        RG-1.5.0：新增 `retries` 覆盖。批量抓 JS 资产时用 0 ——
+        重试是给"业务接口"用的容错，对"一堆静态脚本里某个卡死的地址"毫无价值，
+        却会把 8s 超时放大成 8+8+8≈25s（aikefu 实测：150 个脚本 × 该放大系数 → 13 分钟）。
+        """
+        budget = MAX_REQUEST_RETRIES if retries is None else max(0, retries)
         if self.options.sleep:
             time.sleep(self.options.sleep)
-        for attempt in range(MAX_REQUEST_RETRIES + 1):
+        for attempt in range(budget + 1):
             page, body = self._fetch_once(url, allow_redirects=allow_redirects)
-            if not page.error or attempt >= MAX_REQUEST_RETRIES:
+            if not page.error or attempt >= budget:
                 return page, body
             time.sleep(0.25 * (2**attempt))
         return page, body
@@ -678,6 +783,13 @@ class Scanner:
                             "响应含 WAF/防护设备指纹：拦截页不等于目标无内容",
                         )
                     )
+                # RG-1.5.0：Shiro-550 指纹（10.28.0.37 手工才发现，不该靠人）
+                shiro_finding = detect_shiro_rememberme(
+                    {str(k).lower(): str(v) for k, v in response.headers.items()}
+                )
+                if shiro_finding is not None:
+                    shiro_finding.url = response.url
+                    page.findings.append(shiro_finding)
                 extraction_base = self.options.custom_base or response.url
                 if urlsplit(response.url).path.lower().endswith(".map"):
                     map_sources = extract_source_map_sources(text)
@@ -1217,7 +1329,25 @@ class Scanner:
         for seed in seeds:
             enqueue(seed)
 
+        # RG-1.5.0：脚本资产阶段加两道保险，解决 aikefu「13 分钟扫不完」。
+        # 采样定位（faulthandler，25s 一次）：瓶颈在 `_scan_script_assets` 的 as_completed。
+        # 成因是 8s 超时 × 3 次重试 × 批次数 × 扫描轮次 的乘算 ——
+        # 单个卡死脚本 ≈ 25s，150 个脚本 / 12 线程 ≈ 13 批 ≈ 5 分钟，再乘 --scan 轮次。
+        #   ① 批量抓脚本不重试（retries=0）：重试救不了本来就抓不到的静态文件；
+        #   ② 阶段总预算 + 单批超时：到点就带着已有结果继续，绝不无限等。
+        deadline = time.monotonic() + max(5.0, self.options.script_time_budget)
+        # 单批超时 = 剩余总预算，而不是按批拍一个固定值。
+        # 实测教训：`_adaptive_workers` 在该站因连接重置降到 base//3，
+        # 12 个资产的批只能 4 并发跑 → 3 轮 × 8s ≈ 24s，固定 16s/32s 的批超时
+        # 会把它当成"卡死"整批丢掉（aikefu: 229 JS → 只剩 7 个页面、435 → 3 接口）。
+        # 用"剩余预算"就没这个问题：批内再慢也只是把预算用掉，不会误杀正常响应。
         while queue and len(visited) < self.options.max_scripts:
+            if time.monotonic() > deadline:
+                report.errors.append(
+                    f"script budget exhausted: 已抓 {len(visited)} 个脚本，"
+                    f"剩余 {len(queue)} 个未抓（--script-time-budget={self.options.script_time_budget}s）"
+                )
+                break
             batch: list[ScriptAsset] = []
             while queue and len(batch) < self.options.threads and len(visited) + len(batch) < self.options.max_scripts:
                 asset = queue.pop(0)
@@ -1228,29 +1358,42 @@ class Scanner:
             if not batch:
                 continue
             with ThreadPoolExecutor(max_workers=self._adaptive_workers(self.options.threads)) as pool:
-                futures = {pool.submit(self._fetch, asset.url): asset for asset in batch}
-                for future in as_completed(futures):
-                    asset = futures[future]
-                    try:
-                        page, body = future.result()
-                    except Exception as exc:
-                        report.errors.append(f"script worker: {type(exc).__name__}: {exc}")
-                        continue
-                    if page.error:
-                        report.errors.append(f"{page.url}: {page.error}")
-                    if page.status in self._filtered_statuses or page.length in self._filtered_lengths:
-                        continue
-                    if self._invalid_script_response(asset, page, body):
-                        continue
-                    self._record_script_page(report, page)
-                    if page.status == 404 or asset.depth >= self.options.script_depth:
-                        continue
-                    source_url = page.final_url or page.url
-                    for child in page.javascript:
-                        enqueue(ScriptAsset(child, source_url, asset.depth + 1, "nested-js"))
-                    for link in page.links:
-                        if self._is_source_map(link):
-                            enqueue(ScriptAsset(link, source_url, asset.depth + 1, "source-map"))
+                futures = {
+                    pool.submit(self._fetch, asset.url, True, 0): asset for asset in batch
+                }
+                remaining = max(5.0, deadline - time.monotonic())
+                try:
+                    completed = as_completed(futures, timeout=remaining)
+                    for future in completed:
+                        asset = futures[future]
+                        try:
+                            page, body = future.result()
+                        except Exception as exc:
+                            report.errors.append(f"script worker: {type(exc).__name__}: {exc}")
+                            continue
+                        if page.error:
+                            report.errors.append(f"{page.url}: {page.error}")
+                        if page.status in self._filtered_statuses or page.length in self._filtered_lengths:
+                            continue
+                        if self._invalid_script_response(asset, page, body):
+                            continue
+                        self._record_script_page(report, page)
+                        if page.status == 404 or asset.depth >= self.options.script_depth:
+                            continue
+                        source_url = page.final_url or page.url
+                        for child in page.javascript:
+                            enqueue(ScriptAsset(child, source_url, asset.depth + 1, "nested-js"))
+                        for link in page.links:
+                            if self._is_source_map(link):
+                                enqueue(ScriptAsset(link, source_url, asset.depth + 1, "source-map"))
+                except TimeoutError:
+                    # 单批超时：把未完成的 future 取消，带着已完成的结果继续，
+                    # 绝不让一个卡死的静态资源拖住整场扫描。
+                    for pending in futures:
+                        pending.cancel()
+                    report.errors.append(
+                        f"script budget exhausted: {len(batch)} 个脚本未在剩余预算内抓完，已跳过"
+                    )
         return visited
 
     @staticmethod
@@ -1945,6 +2088,47 @@ class Scanner:
         return result
 
     @staticmethod
+    def _append_known_risk_findings(report: ScanReport) -> None:
+        """RG-1.5.0：把「路径本身即风险」的接口补进发现。
+
+        cmp.zsins.com 的 `/wls-wsat/CoordinatorPortType` 被工具**正确收录**，
+        但发现数 0 —— 认得出路径却不认识含义，等于把判断成本全丢给使用者。
+        这里只对**有状态证据**的 URL 报告：
+          - 探针探过且状态是 2xx/3xx，或
+          - 该 URL 真的被抓成过页面（report.pages）
+        没探过的、404 的一律不报，避免为了凑发现而刷路径。
+        """
+        status_by_url: dict[str, int | None] = {}
+        for candidate in report.discovery_candidates:
+            if candidate.probed:
+                status_by_url[_url_identity(candidate.url)] = candidate.status
+        fetched = {_url_identity(page.final_url or page.url) for page in report.pages}
+        targets = list(report.endpoints) + list(report.endpoints_catch_all)
+        # 粒度是「每主机每类攻击面一条」，不是每路径一条。
+        # audit 实测：`/actuator/metrics/*` 24 条子路径各报一条 → 5 条真发现被淹成 35 条。
+        # "这台主机暴露了 actuator" 是一个结论，子路径数量记进 occurrences。
+        seen: dict[tuple[str, str], Finding] = {}
+        for url in targets:
+            identity = _url_identity(url)
+            status = status_by_url.get(identity)
+            reachable = False
+            if status is not None and 200 <= int(status) < 400:
+                reachable = True
+            elif identity in fetched:
+                reachable = True
+            if not reachable:
+                continue
+            host = (urlsplit(url).hostname or "").lower()
+            for finding in known_path_findings(url):
+                key = (finding.kind, host)
+                previous = seen.get(key)
+                if previous is None:
+                    seen[key] = finding
+                    report.findings.append(finding)
+                    continue
+                previous.occurrences += 1
+
+    @staticmethod
     def _split_catch_all_endpoints(report: ScanReport) -> tuple[list[str], list[str]]:
         """RG-BUG-018：剔除已探明是「兜底页/壳页」的路径。
 
@@ -1959,6 +2143,13 @@ class Scanner:
           - `uniform` 为真（同摘要 ≥3 次，且与基线一致）
           - 或 rejected 且 error 正是 "matches not-found baseline"
         未探测过的路径、401/403（认证墙）、405（方法不允许）一律保留 —— 它们是真接口。
+
+        RG-1.5.0 两处收紧：
+          1. **3xx 判兜底必须靠"同一 Location"**。10.28.0.37 实测：22 条 `/modules/*`
+             全是 302 跳 `/login`、空 body —— 那是**重定向型兜底**，与 SPA 壳页是两件事。
+             所以 3xx 只有 `uniform`（同摘要/同 Location ≥3 次）才算兜底；
+             各自跳向不同地址的 3xx 是**真重定向**，必须留在接口清单里。
+          2. **互斥不变式**：同一个 URL 不允许同时出现在 endpoints 与 endpoints_catch_all。
         """
         catch_all: set[str] = set()
         for candidate in report.discovery_candidates:
@@ -1967,12 +2158,18 @@ class Scanner:
             if candidate.uniform:
                 catch_all.add(_url_identity(candidate.url))
                 continue
+            # 「响应体等于 not-found 基线」这条只对 2xx 成立：3xx 的 body 通常为空，
+            # 空 == 空 会制造假匹配（10.28.0.37 的 302 就是这么被判成壳页的）。
+            if candidate.status is not None and 300 <= int(candidate.status) < 400:
+                continue
             if not candidate.accepted and (candidate.error or "").strip() == "matches not-found baseline":
                 catch_all.add(_url_identity(candidate.url))
         if not catch_all:
             return report.endpoints, []
-        kept = [url for url in report.endpoints if _url_identity(url) not in catch_all]
+        # 互斥：先按 catch_all 分桶，再保证 dropped 里的 URL 不会同时留在 kept
         dropped = [url for url in report.endpoints if _url_identity(url) in catch_all]
+        dropped_ids = {_url_identity(url) for url in dropped}
+        kept = [url for url in report.endpoints if _url_identity(url) not in dropped_ids]
         return kept, dropped
 
     @staticmethod
@@ -2103,6 +2300,10 @@ class Scanner:
             target=normalized, started_utc=utc_now(), tool_version=__version__
         )
         self._reset_stats()
+        # RG-1.5.0：Shiro-550 指纹。被动检测几乎不可能触发 —— 服务端只在**收到无效
+        # rememberMe** 时才回 `deleteMe`。10.28.0.37 这条是手工 curl 才发现的，
+        # 工具应当自己发出这一次（单条 GET，带无效 cookie，无破坏性）。
+        self._probe_shiro_fingerprint(report, normalized)
         queue: list[tuple[str, int]] = [(normalized, 0)]
         queued = {normalized}
         visited: set[str] = set()
@@ -2262,8 +2463,14 @@ class Scanner:
         with self._stats_lock:
             report.request_stats = dict(self._stats)
         endpoint_urls: dict[str, str] = {}
+        target_host = (urlsplit(report.target).hostname or "").lower()
         for url in report.endpoints:
             if self._is_noise_endpoint(url):
+                continue
+            # RG-1.5.0：前端 JS 里的「本机 agent/调试服务」地址不是目标接口。
+            # 目标是本机时（扫 127.0.0.1）不启用该过滤，否则会把目标自己删光。
+            host = (urlsplit(url).hostname or "").lower()
+            if host in CLIENT_LOCAL_HOSTS and host != target_host:
                 continue
             stripped = _strip_cache_buster(url)
             endpoint_urls.setdefault(_url_identity(stripped), stripped)
@@ -2279,13 +2486,14 @@ class Scanner:
         # 先改写再过滤等于让探针结论全部失配。
         for prefix in report.api_bases:
             report.endpoints = self._apply_env_base(report.endpoints, prefix)
-        seen: set[tuple[str, str, str]] = set()
-        unique_findings: list[Finding] = []
-        for finding in report.findings:
-            key = (finding.kind, finding.url, finding.evidence)
-            if key not in seen:
-                seen.add(key)
-                unique_findings.append(finding)
+        # RG-1.5.0：已知高危路径（wls-wsat / actuator / druid / swagger / nacos …）。
+        # 只在有探针状态证据时报告，避免给 404 路径瞎报。
+        self._append_known_risk_findings(report)
+        # RG-1.5.0：按 kind 语义去重。
+        # 以前 key 含 evidence，于是「同一文件里 AES.encrypt/AES.decrypt/DES.encrypt…」
+        # 被算成 6 条发现（aikefu、10.28.0.37 都实测到），"发现数"虚高 3–6 倍。
+        # 但 internal_ip 这类**带具体取值**的不能合并：同文件 4 个不同内网 IP 是 4 条信息。
+        unique_findings = merge_findings(report.findings)
         report.findings, report.findings_low_signal = self._split_findings(unique_findings)
         report.entry_status = self._entry_status(report)
         report.finished_utc = utc_now()
