@@ -110,7 +110,7 @@
 
 - `endpoints` 过滤客户端本地地址（`127.0.0.1` / `localhost` / `0.0.0.0`），
   前端 JS 里的本机 agent 地址不再算目标接口（contract 实测混入 3 条）；目标是本机时不启用该过滤。
-- 新增 `tests/test_v150_features.py` 18 条回归。
+- 新增 `tests/test_v150_features.py` 20 条回归。
 
 ### 验证
 
@@ -118,6 +118,9 @@
 - aikefu 对齐基线：**9 页 / 229 JS / 435 接口 / 0 错误 / 46s**（v1.3.10 为 9 / 229 / 435 / 43s），
   发现数 10 → 4。
 - 10.28.0.37：`des_usage` **6 → 0**；`shiro_rememberme` 由工具自动产出。
+- inskb：217 页 / 199 接口 / 6 条 `internal_ip`，**4 个不同内网 IP 全部保留**（去重没误伤取值类）。
+- contract（`http://`，94s / 344 页）：接口 **1205 → 1202**，减少的正是 3 条 `127.0.0.1:9588`；
+  `endpoints ∩ endpoints_catch_all = ∅`；兜底 29 条与旧报告逐条一致。
 
 ---
 
