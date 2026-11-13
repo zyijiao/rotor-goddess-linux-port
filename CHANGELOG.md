@@ -56,6 +56,55 @@
 
 ---
 
+## [1.5.4] — 2026-11-13
+
+> 降噪补丁：修 `hardcoded_crypto_key` 把 **URL 查询参数拼接**误报成「硬编码密钥」。
+
+### 缺陷（RG-BUG-028）
+
+压缩 JS 里到处都是这种写法：
+
+```js
+axios({url: "api/xcoa-mobile/v1/iam-law/dictionary?key=" + e, method: "get"})
+```
+
+`?key="` 结尾的引号 + `+e` 拼接 + `,method:"` 开头的引号，被规则
+`(?:key|iv|secret|salt)\s*[:=]\s*["'][^"']{6,64}["']` 当成一个**引号内的字面量**，
+证据记为 `key="+e,method:"`。
+
+根因在降噪判据：`_JS_SYNTAX_IN_VALUE` 只认 `;(){}<>`\`=>if return`，
+不含 `+` 和 `,`，所以拼接运算符没被识别成「取值含 JS 语法」。
+
+### 影响（实测数字）
+
+同一份压缩 bundle 在 14 个文件里重复出现该模式 → **13 条 `high` 误报**。
+误报率 100%（该目标全部 hardcoded_crypto_key 命中都是这一类），
+把真正需要关注的问题淹没了。
+
+### 修复
+
+`_JS_SYNTAX_IN_VALUE` 补 `+` `,`：
+
+```python
+-JS_SYNTAX_IN_VALUE = re.compile(r"[;(){}<>`\\]|=>|\bif\b|\breturn\b")
++JS_SYNTAX_IN_VALUE = re.compile(r"[;(){}<>`\\+,]|=>|\bif\b|\breturn\b")
+```
+
+判据仍是**取值形态**（密钥材料不含拼接运算符或属性分隔符），不是站点词表，
+符合 ARCHITECTURE §2 原则 3。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 目标实测 | `high` 13 → **0**；证据转入 `findings_low_signal`（不丢失） |
+| 真实密钥保留 | `key:"a1b2c3d4e5f6g7h8"`、`iv:"0123456789abcdef"`、`secret:`、`salt:`、base64、`CryptoJS.enc.Utf8.parse(...)` 全部仍报 |
+| 原判据回归 | `;` `(` `)` `=>` `if` `return` 等原有形态仍生效 |
+| 单测 | 新增 `tests/test_v154_crypto_key_noise.py` 4 条 |
+| 全量 | **449 passed**（原 445 + 4） |
+
+---
+
 ## [1.5.3] — 2026-11-13
 
 > 纯清理版：**不改任何探测逻辑**，只把代码/测试/文档里残留的真实站点标识

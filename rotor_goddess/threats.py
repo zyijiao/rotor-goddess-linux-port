@@ -328,7 +328,12 @@ LIBRARY_VOCAB = frozenset(
     }
 )
 # 取值里出现这些字符说明抓到的不是"值"，而是压缩后的代码碎片
-_JS_SYNTAX_IN_VALUE = re.compile(r"[;(){}<>`\\]|=>|\bif\b|\breturn\b")
+# RG-BUG-028（v1.5.4）：补 `+` `,` —— 压缩代码里 `?key="+e,method:"` 这类
+# **字符串拼接 + 对象字面量续写**，被原规则当成「引号内含 6-64 字符的值」，
+# 实测在单个目标的压缩 bundle 里产生 13 条 High 误报（全部是 URL 查询参数拼接）。
+# 判据仍是形态：密钥材料不会含 `+` 拼接运算符或 `,` 属性分隔符。
+# 真实密钥用例（key:"a1b2...", iv:"0123..."）不受影响。
+_JS_SYNTAX_IN_VALUE = re.compile(r"[;(){}<>`\\+,]|=>|\bif\b|\breturn\b")
 _IDENTIFIER_VALUE_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _PATH_LIKE_VALUE_RE = re.compile(r"^(?:/|//|https?://|\.{1,2}/)")
 _ASSIGNED_VALUE_RE = re.compile(

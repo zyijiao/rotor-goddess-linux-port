@@ -13,7 +13,7 @@ build/
 # 新版本发版时，把上一个版本的 distN/ 一起删掉（git rm -r）。
 # 历史 wheel 不会丢：每个 tag 都是快照，老版本 wheel 仍在对应 tag 里，
 # 也已作为 Release 附件上传。
-# 例：发 v1.5.4 时保留 dist154/，删掉 dist153/。
+# 例：发 v1.5.4 时保留 dist154/，删除 dist153/。
 
 # 扫描输出目录（站点测试记录，不随仓库发版）
 RotorGoddess-output-combined/
