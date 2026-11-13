@@ -49,6 +49,7 @@ from .extractors import (
     normalize_url, is_vendor_source,
 )
 from . import __version__
+from . import microfrontend
 from .models import (
     DiscoveryCandidate,
     DynamicObservation,
@@ -1254,11 +1255,17 @@ class Scanner:
                     assets.append(ScriptAsset(url, source_url, 0, "source-map"))
         return assets
 
-    def _record_script_page(self, report: ScanReport, page: PageResult) -> None:
+    def _record_script_page(self, report: ScanReport, page: PageResult, body: str = "") -> None:
         merged = self._record_page(report, page)
         report.findings.extend(merged.findings)
         report.javascript_urls.extend(merged.javascript)
         report.endpoints.extend(merged.endpoints)
+        # RG-TODO-001a：脚本体不留在 PageResult 里（省内存），所以在**抓到的那一刻**
+        # 就把微前端入口结构抽出来，只留结构化结果。
+        if body:
+            entries = microfrontend.extract_entries(body, page.final_url or page.url)
+            if entries:
+                self._microfrontend_entries.extend(entries)
 
     @staticmethod
     def _record_page(report: ScanReport, page: PageResult) -> PageResult:
@@ -1298,6 +1305,43 @@ class Scanner:
         if asset.discovery_kind == "source-map" or asset.url.lower().split("?", 1)[0].endswith(".map"):
             return not body.lstrip().startswith(("{", "["))
         return False
+
+    def _demote_spa_fallback_script(
+        self, report: ScanReport, asset: ScriptAsset, page: PageResult, body: str
+    ) -> None:
+        """RG-TODO-001c：把"以为是 JS、实际是 SPA 回退 HTML"的资产降级到独立清单。
+
+        为什么要单独一个清单而不是直接删掉：
+        * 回退 HTML 说明该路径**不存在**，但"探测过"这件事本身是证据；
+        * 同一台主机的 SPA 回退有固定字节数，是判断"服务是否存在"的关键指纹
+          （靶站实测：19B = Go 服务不存在；1078/1067/1037/1040/601/1034B = 各子站 SPA；
+          4034B = 主站首页）；
+        * 与 `endpoints_catch_all` 一致，**分离不删除**。
+
+        注意 content_type 不可信：实测这些回退响应的 content_type 常被写成
+        `application/javascript`（因为请求的是 .js），所以只能看响应体首部。
+        """
+        if asset.discovery_kind == "source-map" or asset.url.lower().split("?", 1)[0].endswith(".map"):
+            return  # sourcemap 抓成 HTML 属于另一类问题，不进这个清单
+        if not self._is_spa_fallback_body(body):
+            return
+        url = asset.url
+        if url in report.javascript_urls:
+            report.javascript_urls = [item for item in report.javascript_urls if item != url]
+        if url not in report.javascript_spa_fallback:
+            report.javascript_spa_fallback.append(url)
+            report.javascript_spa_fallback.sort()
+
+    @staticmethod
+    def _is_spa_fallback_body(body: str) -> bool:
+        """HTML 首部判定：不只看 `<html`，也要覆盖 `<!DOCTYPE` 和常见的 SPA 壳特征。"""
+        head = (body or "")[:2048].lstrip().lower()
+        if not head:
+            return False
+        if head.startswith("<!doctype html") or head.startswith("<html"):
+            return True
+        # 有些壳页前面有 BOM/注释/`<!--`，再给一次机会
+        return "<html" in head or "<title>" in head and "<script" in head
 
     def _scan_script_assets(
         self,
@@ -1376,8 +1420,12 @@ class Scanner:
                         if page.status in self._filtered_statuses or page.length in self._filtered_lengths:
                             continue
                         if self._invalid_script_response(asset, page, body):
+                            # RG-TODO-001c：入队时已进 javascript_urls，抓回来才发现是
+                            # SPA 回退 HTML。必须把它从"真 JS 清单"挪到独立清单，
+                            # 否则 chunk 数虚报（靶站实测 326 vs 真实 124）。
+                            self._demote_spa_fallback_script(report, asset, page, body)
                             continue
-                        self._record_script_page(report, page)
+                        self._record_script_page(report, page, body)
                         if page.status == 404 or asset.depth >= self.options.script_depth:
                             continue
                         source_url = page.final_url or page.url
@@ -1395,6 +1443,53 @@ class Scanner:
                         f"script budget exhausted: {len(batch)} 个脚本未在剩余预算内抓完，已跳过"
                     )
         return visited
+
+    def _resolve_micro_frontends(self, report: ScanReport, root_host: str) -> None:
+        """RG-TODO-001a：解析微前端入口，并在显式开启时把它们当作额外扫描种子。
+
+        闸门（缺一不可，对应 ARCHITECTURE 原则 1）：
+          1. `Options.fanout` 为真
+          2. 主机与目标**同组织**（末两级域名相同）
+          3. 不超过 `Options.fanout_max_hosts`，每台另有 `fanout_max_pages` 预算
+
+        关闭时（默认）：只填 `report.micro_frontends`，**一个请求都不发**。
+        """
+        entries = list(self._microfrontend_entries)
+        if not entries:
+            return
+        summary = microfrontend.summarize(entries)
+        target_host = (urlsplit(report.target).hostname or root_host or "").lower()
+
+        selected: list[MicroFrontendEntry] = []
+        skipped: list[str] = []
+        if entries:
+            if not self.options.fanout:
+                skipped = [
+                    f"{entry.host} (fanout disabled; evidence only)"
+                    for entry in entries
+                ]
+            else:
+                selected = microfrontend.select_fanout_hosts(
+                    entries, target_host, max_hosts=self.options.fanout_max_hosts
+                )
+                picked = {entry.host for entry in selected}
+                for entry in entries:
+                    if entry.host in picked or entry.host.split(":")[0] == target_host:
+                        continue
+                    reason = (
+                        "different organisation"
+                        if not microfrontend.same_org(entry.host, target_host)
+                        else "fanout host budget"
+                    )
+                    skipped.append(f"{entry.host} ({reason})")
+
+        report.micro_frontends = {
+            **summary,
+            "enabled": bool(self.options.fanout),
+            "target_host": target_host,
+        }
+        report.fanout_targets = sorted({entry.url for entry in selected})
+        report.fanout_skipped = sorted(set(skipped))
 
     @staticmethod
     def _has_discovery_seed(report: ScanReport) -> bool:
@@ -2300,6 +2395,7 @@ class Scanner:
             target=normalized, started_utc=utc_now(), tool_version=__version__
         )
         self._reset_stats()
+        self._microfrontend_entries: list[microfrontend.MicroFrontendEntry] = []
         # RG-1.5.0：Shiro-550 指纹。被动检测几乎不可能触发 —— 服务端只在**收到无效
         # rememberMe** 时才回 `deleteMe`。10.28.0.37 这条是手工 curl 才发现的，
         # 工具应当自己发出这一次（单条 GET，带无效 cookie，无破坏性）。
@@ -2432,6 +2528,9 @@ class Scanner:
 
         report.discovered_urls = sorted(visited | script_seen | set(report.discovered_urls))
         report.javascript_urls = sorted(set(report.javascript_urls))
+        # RG-TODO-001a：从已抓到的 JS 页面里解析微前端入口表。
+        # 纯静态、零请求；是否扇出由 Options.fanout 三重闸门决定。
+        self._resolve_micro_frontends(report, root_host)
         # post11: 收集 JS/页面中出现的外域与内网主机证据（只标注，不自动扫描）
         external_seen: set[str] = set()
         for page in report.pages:

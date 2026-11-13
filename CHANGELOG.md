@@ -48,6 +48,39 @@
 
 ---
 
+## [1.5.1] — 2026-11-12
+
+> 来源：2026-11 财产险 UmiJS/React 微前端靶站实测。
+> 这一版补的是**发现深度**——v1.5.0 之前，主 bundle 之后的功能面代码完全够不着。
+
+### RG-TODO-001a 微前端入口扇出（关闭 RG-TODO-001b 的「不做」决定）
+
+- **现象**：靶站主 bundle 有 `{"zat-tulips-product-ui":{local:"//…dev…",sit:"//…sit…",uat:"//…uat…",prd:"//…"}}`
+  共 **7 应用 × 4 环境 = 28 入口**。v1.3.8 起能收进 `external_evidence`，但**一条都不当扫描种子**，
+  于是 6 个子应用各 1.2MB 独立 bundle 和其中几百个接口全部够不着。实测接口差距 **45 倍**（7 → 316）。
+- **RG-TODO-001b 的结论是错的**：当时判定「28 个入口是扁平列表，没有 key→host 关联，硬做只能启发式」。
+  实测该结构**有明确应用键**（`zat-tulips-*` / `zat-claim-ui` / `zat-renewal-ui`），映射数据完全支持。
+- **做法**：新增 `microfrontend.py`，只认**结构**不认域名——「环境名→主机」表 + 外层应用键。
+  环境名取业界通用集合（local/dev/sit/uat/prd/…），对压缩代码有效。
+- **守原则 1**：默认 `fanout=False`，28 个入口仍只进 `external_evidence`，**零请求**。
+  显式 `--fanout` 后还要过**同组织闸门**（末两级域名相同）和**独立按主机预算**（`--fanout-max-hosts`）。
+- **验证**：真实 umi.js（1.3MB）解析 **28 条 / 7 应用 / 28 主机，0.47s**；跨组织的 `za-tech.net` 被正确拒绝。
+
+### RG-TODO-001c SPA 回退 HTML 不再混入真 JS 清单
+
+- **现象**：326 个 webpack chunk 下载后 **202 个是 `<!DOCTYPE html>`**（同一份首页回退），真 JS 只有 124 个。
+  不分离就会把 chunk 数**虚报 2.6 倍**，"每个 chunk 都扫过"的结论跟着虚。
+- **真因**：`javascript_urls.append()` 在**入队时**执行，而 `_invalid_script_response()` 的剔除在**抓取后**，
+  被剔除的资产仍留在清单里。
+- **做法**：新增 `javascript_spa_fallback` 字段，抓回后发现是 HTML 就从 `javascript_urls` 挪过去。
+  沿用 RG-BUG-021 的**分离不删除**原则；同时 `content_type` 不可信（这些回退常被标成
+  `application/javascript`），只按响应体首部判。
+
+### 已知边界（本版未做，见 STATUS）
+
+- 扇出后**只登记目标，不递归展开子站的 chunk map**（子站 bundle → chunk 的二次展开留待下版）
+- 子站存活判定仍靠调用方看 `javascript_spa_fallback` 字节数，未内建指纹表
+
 ## [1.5.0] — 2026-10-26
 
 > 来源：contract / inskb / cmp / aikefu / 10.28.0.37 五个站点的实测问题清单

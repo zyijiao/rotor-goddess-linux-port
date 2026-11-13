@@ -132,6 +132,56 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         if report.endpoints_catch_all
         else ""
     )
+    # RG-TODO-001a / 001c：微前端入口结构与 SPA 回退分离。两者都属于
+    # 「解析到了但（默认）没请求」，必须让人看得到，否则又会变成"判错了和漏了长得一样"。
+    mf = report.micro_frontends or {}
+    mf_rows = "\n".join(
+        "<tr><td><code>{}</code></td><td>{}</td></tr>".format(
+            html.escape(str(app)), html.escape(", ".join(hosts))
+        )
+        for app, hosts in (mf.get("by_app") or {}).items()
+    )
+    mf_section = (
+        "<h2>微前端入口（RG-TODO-001a，默认只解析不请求）</h2>"
+        "<p>从 JS 部署清单里解析出的「应用 → 环境 → 主机」。"
+        "默认**一个请求都不发**；要真的跟进请加 <code>--fanout</code>"
+        "（同组织 + 独立预算闸门）。</p>"
+        f"<p>入口 {mf.get('entries', 0)} 条 / 主机 {mf.get('hosts', 0)} 台 / "
+        f"应用 {mf.get('apps', 0)} 个 / 环境 {html.escape(', '.join(mf.get('envs') or []))} / "
+        f"扇出开关 <b>{'开启' if mf.get('enabled') else '关闭'}</b></p>"
+        f"<table><thead><tr><th>应用键</th><th>主机</th></tr></thead><tbody>{mf_rows}</tbody></table>"
+        if mf.get("by_app")
+        else ""
+    )
+    fanout_rows = "\n".join(
+        f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.fanout_targets
+    )
+    skipped_rows = "\n".join(
+        f"<tr><td>{html.escape(item)}</td></tr>" for item in report.fanout_skipped
+    )
+    fanout_section = (
+        "<h2>扇出结果（RG-TODO-001a）</h2>"
+        f"<h3>实际扇出目标 {len(report.fanout_targets)} 台</h3>"
+        f"<table><thead><tr><th>URL</th></tr></thead><tbody>{fanout_rows}</tbody></table>"
+        f"<h3>未扇出 {len(report.fanout_skipped)} 条（含原因）</h3>"
+        f"<table><thead><tr><th>主机（原因）</th></tr></thead><tbody>{skipped_rows}</tbody></table>"
+        if report.fanout_targets or report.fanout_skipped
+        else ""
+    )
+    spa_rows = "\n".join(
+        f"<tr><td><code>{html.escape(url)}</code></td></tr>"
+        for url in report.javascript_spa_fallback
+    )
+    spa_section = (
+        "<h2>SPA 回退 HTML（RG-TODO-001c，不是 JS，已从脚本清单分离）</h2>"
+        "<p>这些路径请求后返回的是首页 HTML（状态码多为 200，<code>content_type</code> 还可能被"
+        "标成 <code>application/javascript</code>）。<b>分离不删除</b>。</p>"
+        "<p>附带价值：同一主机的回退字节数是<b>服务存活指纹</b> —— "
+        "实测 19B = 服务不存在；1078/1067/1037/1040/601/1034B = 各子站 SPA；4034B = 主站首页。</p>"
+        f"<table><thead><tr><th>URL</th></tr></thead><tbody>{spa_rows}</tbody></table>"
+        if report.javascript_spa_fallback
+        else ""
+    )
     external_rows = "\n".join(
         f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.external_evidence
     )
@@ -192,7 +242,7 @@ code{{white-space:pre-wrap;word-break:break-all}} .summary{{display:flex;gap:1re
 {status_card}
 {waf_card}
 <div class="summary"><div class="card">页面 {len(report.pages)}</div><div class="card">发现 {len(report.findings)}</div>{low_signal_card}{catch_all_card}<div class="card">接口 {len(report.endpoints)}</div>{api_base_cards}<div class="card">运行时路由 {len(report.runtime_routes)}</div><div class="card">发现候选 {len(report.discovery_candidates)}</div><div class="card">不确定 {sum(1 for item in report.discovery_candidates if item.inconclusive)}</div><div class="card">需认证 {sum(1 for item in report.discovery_candidates if item.auth_walled)}</div><div class="card">错误 {len(report.errors)}</div>{stats_cards}</div>
-{catch_all_section}<h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
+{catch_all_section}{mf_section}{fanout_section}{spa_section}<h2>外域/内网主机证据（仅标注，未自动扫描）</h2><table><thead><tr><th>URL</th></tr></thead><tbody>{external_rows}</tbody></table>
 <h2>异域 baseURL 关联证据（RG-COMPOSE-003，仅串联不扫描）</h2><table><thead><tr><th>关联</th></tr></thead><tbody>{external_api_rows}</tbody></table>
 <h2>威胁匹配</h2><table><thead><tr><th>级别</th><th>类型</th><th>URL</th><th>证据</th><th>说明</th></tr></thead><tbody>{findings}</tbody></table>
 {low_signal_section}

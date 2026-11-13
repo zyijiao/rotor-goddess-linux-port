@@ -29,6 +29,17 @@ class Options:
     # 用于验证"业务接口全是 POST"的企业级 SPA（否则永远无法确认任何接口）。
     probe_post: bool = False
     custom_base: str | None = None
+    # RG-TODO-001a：微前端入口扇出（默认关闭 = 与 v1.5.0 行为一致）
+    #
+    # 靶站实测：主 bundle 里有一张 7 应用 × 4 环境 = 28 入口的配置表。
+    # 每个子应用是独立前端 + 独立 bundle + 独立 API 面，不扇出就够不着那 6×1.2MB 代码。
+    #
+    # 但 ARCHITECTURE 原则 1 写明「JS 里出现的外域不得自动请求」，所以这里做成
+    # **三重闸门**：显式开关 + 同组织校验 + 独立按主机预算。默认 False 时，
+    # 28 个入口仍然只进 external_evidence（与 v1.5.0 完全一致）。
+    fanout: bool = False
+    fanout_max_hosts: int = 8
+    fanout_max_pages: int = 40
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +176,12 @@ class ScanReport:
     pages: list[PageResult] = field(default_factory=list)
     discovered_urls: list[str] = field(default_factory=list)
     javascript_urls: list[str] = field(default_factory=list)
+    # RG-TODO-001c：入队时以为是 JS、抓回来发现是 SPA 回退 HTML 的资产。
+    # 靶站实测 326 个 webpack chunk 里 202 个是 `<!DOCTYPE html>`（同一份首页），
+    # 真 JS 只有 124 个 —— 不加这道分离，chunk 数会虚报 2.6 倍，
+    # 下游"每个 chunk 都扫过了"的结论跟着一起虚。
+    # 与 endpoints_catch_all 同一原则：**分离不删除**，仍然列出来供人工核对。
+    javascript_spa_fallback: list[str] = field(default_factory=list)
     endpoints: list[str] = field(default_factory=list)
     endpoint_evidence: list[EndpointEvidence] = field(default_factory=list)
     runtime_routes: list[RuntimeRoute] = field(default_factory=list)
@@ -182,6 +199,11 @@ class ScanReport:
     # RG-BUG-021：探针判为"壳页/兜底页"的路径。**只是不计入接口数，不销毁** ——
     # SPA 站点的接口常挂在别的主机上，删掉等于把真接口一起扔掉（target-4 实测 97→8）。
     endpoints_catch_all: list[str] = field(default_factory=list)
+    # RG-TODO-001a：从 JS 里解析出的微前端入口结构（应用 → 环境 → 主机）。
+    # 无论如何都填充（纯静态解析，零请求）；是否真的去扫由 Options.fanout 决定。
+    micro_frontends: dict[str, Any] = field(default_factory=dict)
+    fanout_targets: list[str] = field(default_factory=list)
+    fanout_skipped: list[str] = field(default_factory=list)
     waf: list[str] = field(default_factory=list)  # v1.3.1: WAF 指纹（雷池/Cloudflare/安全狗等）
     request_stats: dict[str, int] = field(default_factory=dict)  # v1.3.1: 请求/重试/重置次数
 

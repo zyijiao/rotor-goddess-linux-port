@@ -21,6 +21,52 @@
 | 从 source map 还原源码再提取 | 把 WAF 拦截页当成"目标没内容"（已识别并单独报告） |
 | 识别前端暴露的密钥、内网 IP、私钥、WAF 指纹 | |
 
+### 关于微前端：默认只解析，`--fanout` 才跟进子应用
+
+UmiJS / single-spa / qiankun 这类架构的主 bundle 里常有一张部署清单：
+
+```javascript
+{"zat-tulips-product-ui":{
+   local:"//app-product.dev.example.com",
+   sit:  "//app-product.sit.example.com",
+   prd:  "//app-product.example.com"}, ...}
+```
+
+**默认行为（不改变 v1.5.0）**：解析出结构填进 `micro_frontends`，同时进 `external_evidence`，
+**一个请求都不发**。被跳过的每条都写进 `fanout_skipped` 并注明原因。
+
+**要真的跟进子应用，显式加 `--fanout`**：
+
+```bash
+rotor-goddess <target> --fanout --fanout-max-hosts 8 --fanout-max-pages 40
+```
+
+三重闸门（缺一不扇出）：
+
+1. `--fanout` 显式开启
+2. **同组织** —— 子主机与目标末两级域名必须一致；`ssoUrl` 指向的外部域一律拒绝
+3. **独立预算** —— `--fanout-max-hosts` 台数 + 每台 `--fanout-max-pages` 页数，不占 `--max-pages`
+
+报告里怎么看：
+
+| 字段 | 含义 |
+|---|---|
+| `micro_frontends.by_app` | 应用键 → 主机清单（压缩代码里也能还原出应用名） |
+| `fanout_targets` | 实际要扇出的主机（空数组 = 没扇出） |
+| `fanout_skipped` | 被跳过的主机 + 原因 |
+
+### 关于 SPA 回退：`javascript_spa_fallback`
+
+很多站点对不存在的 `.js` 路径返回**首页 HTML**（状态码还是 200）。这类响应不是 JS，
+混进 `javascript_urls` 会把脚本数虚报——靶站实测 326 个 chunk 里 **202 个是回退 HTML**，
+真 JS 只有 124 个。
+
+现在它们被分离到 `javascript_spa_fallback`（**分离不删除**，仍列出供核对）。
+注意 `content_type` 不可信：这些回退常被标成 `application/javascript`，只能按响应体首部判。
+
+顺带价值：同一主机的回退字节数是**服务存活指纹**（实测 19B = 服务不存在；
+1078/1067/1037/1040/601/1034B = 各子站 SPA；4034B = 主站首页）。
+
 ### 关于 POST 接口：默认只记录，`--probe-post` 才探测
 
 默认只发 **GET / HEAD**。从 JS 里提取到的 POST 接口会进入报告作为**证据**，

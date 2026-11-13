@@ -87,6 +87,26 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow empty-body POST probes for POST-only APIs (default: never send non-idempotent requests)",
     )
+    result.add_argument(
+        "--fanout",
+        action="store_true",
+        help=(
+            "treat same-organisation micro-frontend entries found in JS as extra scan seeds "
+            "(default: record them as evidence only, never request them)"
+        ),
+    )
+    result.add_argument(
+        "--fanout-max-hosts",
+        type=int,
+        default=8,
+        help="cap on how many micro-frontend hosts to fan out to (independent per-host budget)",
+    )
+    result.add_argument(
+        "--fanout-max-pages",
+        type=int,
+        default=40,
+        help="pages allowed per fanned-out host (independent of --max-pages)",
+    )
     result.add_argument("--settings", type=Path, default=data_root / "settings.txt")
     result.add_argument("--headers", type=Path, default=data_root / "headers.txt")
     result.add_argument("--output", type=Path, default=Path("RotorGoddess-output"))
@@ -169,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
             discovery_max_probes=max(1, args.discover_max_probes),
             probe_post=bool(args.probe_post),
             custom_base=str(legacy.get("custom_base", args.custom_base)) if legacy.get("custom_base", args.custom_base) else None,
+            fanout=bool(args.fanout),
+            fanout_max_hosts=max(0, int(args.fanout_max_hosts)),
+            fanout_max_pages=max(1, int(args.fanout_max_pages)),
         )
         print(f"[*] 扫描目标: {target} depth={options.depth} threads={options.threads}")
         try:

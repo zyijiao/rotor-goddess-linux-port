@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.3.9`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：`1.5.1`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -33,6 +33,18 @@
 - **不得**自动请求、探测、爬取或动态扫描
 
 跨域跟进若将来实现，必须同时满足：用户显式开启 + 白名单 + 独立的按主机预算。
+
+**v1.5.1 已实现该闸门（`microfrontend.py` + `--fanout`）**，这是目前唯一的跨主机路径：
+
+| 闸门 | 实现 |
+|---|---|
+| 用户显式开启 | `Options.fanout`（CLI `--fanout`），**默认 False** |
+| 白名单 | `same_org()`：末两级域名必须与目标一致（`za-tech.net` 这类外部 SSO 域一律拒绝） |
+| 独立预算 | `--fanout-max-hosts`（主机数）+ `--fanout-max-pages`（每主机页数），不占 `--max-pages` |
+
+默认关闭时，JS 里的微前端入口**只进 `external_evidence` / `micro_frontends`，零请求**。
+被闸门拒掉的每一条都必须写进 `fanout_skipped` 并注明原因（`fanout disabled` /
+`different organisation` / `fanout host budget`）——沿用「未探测必须写明原因」原则。
 
 ### 原则 2：没请求过的东西不准叫「已验证」
 
@@ -117,6 +129,20 @@ v1.3.1 起还负责：探测顺序分桶与限额、请求尝试次数与 `reque
 
 `--dynamic` 用 Playwright 采集真实 script / fetch / XHR / frame，回灌到同一发现流程；
 Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取，写入 `runtime_routes`。
+
+### `microfrontend.py` — 微前端入口解析与扇出闸门（v1.5.1）
+
+从 JS 里识别「应用键 → 环境名 → 主机」的配置表（single-spa / qiankun / Module Federation
+部署清单常见形态），解析成结构化入口。
+
+关键约束：
+
+- **只认结构，不认域名**：识别依据是「键是通用环境名（local/dev/sit/uat/prd/…）且值是主机形态
+  的字符串」，对压缩代码同样有效；不为任何站点硬编码
+- 至少 2 个不同主机才算「环境表」（单个偶然命中的 `prd:"//x"` 太弱）
+- 外层容器 `{"app-a":{…},"app-b":{…}}` 不得把内层已收录主机重复记成匿名表
+- **解析 ≠ 请求**：`extract_entries()` 纯静态，扇出与否由 `select_fanout_hosts()`
+  在开关 + 同组织 + 预算三重闸门下决定
 
 ### `threats.py` — 前端暴露信息识别
 
@@ -217,6 +243,8 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 | 清空 Vue Router 守卫 / 改 `meta.auth` | 改变目标行为即污染证据 |
 | 用单个 Webpack 大正则冒充「支持 Webpack」 | 应拆分多策略并各带置信度 |
 | 为减少日志而隐藏请求错误 | 错误本身是证据 |
+| 默认扇出 JS 里发现的微前端主机 | 违反原则 1；必须 `--fanout` 显式开启并过同组织闸门 |
+| 把 SPA 回退 HTML 当 JS 计入 `javascript_urls` | 会让 chunk 数虚报（实测 326 vs 真实 124） |
 
 ---
 
