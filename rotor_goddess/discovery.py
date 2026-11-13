@@ -37,7 +37,7 @@ SENSITIVE_PATHS = [
     "/config.yaml", "/api/", "/api/v1/", "/api/v2/", "/druid/index.html",
     "/druid/websession.html",
     # RG-BUG-015：按中间件分组补齐。之前只有 Tomcat 的 /manager/html，
-    # 碰到 JBoss 靶站（8081）整组都没探过，等于对这类目标盲扫。
+    # 碰到 JBoss 站点（8081）整组都没探过，等于对这类目标盲扫。
     # --- JBoss / WildFly ---
     "/jmx-console/", "/jmx-console/HtmlAdaptor", "/web-console/", "/admin-console/",
     "/invoker/JMXInvokerServlet", "/invoker/EJBInvokerServlet", "/status",

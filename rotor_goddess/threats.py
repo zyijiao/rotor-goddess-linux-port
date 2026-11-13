@@ -68,7 +68,7 @@ RULES = (
         # 本地调试配置里极其常见（`@param domain 如 http://127.0.0.1:8080`），
         # 它不是"内网信息泄露"。链路本地 169.254. 同理。
         # RG-BUG-014：`\d{1,3}` 允许 0-999，把 `10.26.424.298` 这种非法串也当内网 IP。
-        # 两个靶站都实测到过（压缩 JS 里的版本号/编码串恰好凑成这个形状）。
+        # 两个站点都实测到过（压缩 JS 里的版本号/编码串恰好凑成这个形状）。
         # 这里改用合法的八位组（0-255），并保留 RG-BUG-012 的 127./169.254. 排除。
         re.compile(
             r"(?<![\d.])(?:"
@@ -246,7 +246,7 @@ SECRET_UI_IDENT_RE = re.compile(
 def _secret_assignment_is_real(text: str, match: re.Match[str]) -> bool:
     """RG-BUG-011：判断 `xxx_password="..."` 到底是密钥还是 UI 文案。
 
-    靶站实测的两个误报根因：
+    实测的两个误报根因：
       1. `PLEASE_FILL_NEW_PASSWORD="请填写新密码"` —— 正则从 `PASSWORD` 起匹配，
          把 UI 文案变量名截成 `PASSWORD`，标识符语义全丢了；
       2. 若页面按 latin-1 误码（RG-BUG-010），值变成 `ÇëÌîÐ´ÐÂÃÜÂë`，
@@ -282,7 +282,7 @@ def _is_member_access_identifier(text: str, match_start: int) -> bool:
     """RG-BUG-015：`key|iv|secret|salt` 前面是 `.` → 它是成员访问（`obj.key`），
     紧跟的 `:` 只能是三元/switch 的冒号，不是对象字面量的属性分隔符。
 
-    靶站实测：压缩后的 `"keys"===t?r.key:"values"===t?r.value:...` 被
+    实测：压缩后的 `"keys"===t?r.key:"values"===t?r.value:...` 被
     hardcoded_crypto_key 报成 high，证据是 `key:"values"` —— 而 `values` 是
     迭代器的值，跟加密毫无关系。
     """
@@ -305,7 +305,7 @@ def _is_object_property_context(text: str, match_start: int) -> bool:
 
 
 # ===== RG-TODO-002（v1.3.9）：发现侧信噪比 —— 分离 + 标注，不是删除 =====
-# 靶站实测：53 条发现里约 50 条是库代码噪声 ——
+# 实测：53 条发现里约 50 条是库代码噪声 ——
 #   `KEY = 'findIndex'`（lodash 的变量名）        → 取值是标识符，不是密钥材料
 #   `key: "+C;if("`（压缩代码碎片）                → 取值含 JS 语法
 #   `token:"comment"` / `"variable-2"`（Prism）    → 取值是语法高亮器的 token 类型
@@ -383,10 +383,10 @@ def weak_signal_reason(kind: str, url: str, evidence: str) -> str:
 
 
 # ===== RG-1.5.0：注释感知 =====
-# 靶站实测（10.28.0.37）：整片 `des_usage` 误报来自 **CryptoJS 库文件的 JSDoc `@example` 注释**：
+# 实测：整片 `des_usage` 误报来自 **CryptoJS 库文件的 JSDoc `@example` 注释**：
 #     * @example
 #     *     var ciphertext = CryptoJS.AES.encrypt(message, key, cfg);
-# 这是**文档**，不是业务在用加密。aikefu 的同一条规则命中的是真实调用点
+# 这是**文档**，不是业务在用加密。另一站点同一条规则命中的是真实调用点
 # （`var decrypt = CryptoJS.AES.decrypt(word, key, {...})`），必须保留。
 # 结论：修法不能是"文件名黑名单"，而是**区分注释与代码** —— 这样两边都对。
 # 注意 `source_map` **不在此列**：`//# sourceMappingURL=app.js.map` 本身就是注释指令，
@@ -642,7 +642,7 @@ def detect_waf(headers: dict[str, str], text: str) -> list[str]:
 
 
 # ===== RG-1.5.0：已知高危路径规则 =====
-# 动机：cmp.zsins.com 扫描把 `/wls-wsat/CoordinatorPortType` **正确收进了接口清单**，
+# 动机：某次扫描把 `/wls-wsat/CoordinatorPortType` **正确收进了接口清单**，
 # 但"发现数"是 0 —— 工具认得出路径，却不认识它意味着什么，要靠人再去判一次。
 # 这一组规则不看响应差异，只看"这个路径本身是否属于已知攻击面"。
 # 为避免噪音，调用方必须用**探针状态**过滤（见 scanner._known_risk_findings）：
@@ -741,7 +741,7 @@ SHIRO_REMEMBERME_RE = re.compile(r"(?i)rememberMe\s*=\s*deleteMe")
 def detect_shiro_rememberme(headers: dict[str, str]) -> Finding | None:
     """Shiro-550 指纹：未认证时带无效 rememberMe，服务端回 `rememberMe=deleteMe`。
 
-    这只证明**反序列化入口存在**，不证明默认密钥可用（10.28.0.37 实测）。
+    这只证明**反序列化入口存在**，不证明默认密钥可用（实测确认）。
     定级 medium，detail 里写清楚"未验证可利用性"，避免被当成已确认 RCE。
     """
     cookie = headers.get("set-cookie") or headers.get("Set-Cookie") or ""

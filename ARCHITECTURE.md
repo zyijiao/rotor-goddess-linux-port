@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.5.2`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：`1.5.3`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -254,6 +254,7 @@ Vue Router 运行时路由通过**只读** `getRoutes()` / route config 获取�
 | 用单个 Webpack 大正则冒充「支持 Webpack」 | 应拆分多策略并各带置信度 |
 | 为减少日志而隐藏请求错误 | 错误本身是证据 |
 | 默认扇出 JS 里发现的微前端主机 | 违反原则 1；必须 `--fanout` 显式开启并过同组织闸门 |
+| 在代码/注释/测试里写入真实客户域名、项目代号、内网 IP | 仓库对外发布，这些可反推出客户与内网结构。写**现象与经验**，不写**出处** |
 | 把 SPA 回退 HTML 当 JS 计入 `javascript_urls` | 会让 chunk 数虚报（实测 326 vs 真实 124） |
 
 ---

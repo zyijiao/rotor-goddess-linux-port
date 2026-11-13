@@ -128,7 +128,7 @@ class _FakeResponse:
     def __init__(self, status: int, location: str) -> None:
         self.status_code = status
         self.headers = {"location": location}
-        self.url = "https://x.test/Seepln-User"
+        self.url = "https://x.test/Acme-User"
         self.encoding = ""
         self.apparent_encoding = ""
         self.is_redirect = status in {301, 302, 303, 307, 308}
@@ -158,18 +158,18 @@ class _FakeSession:
             raise requests.ConnectTimeout(
                 "HTTPConnectionPool(host='x.test', port=1080): Max retries exceeded"
             )
-        return _FakeResponse(301, "http://x.test:1080/Seepln-User/")
+        return _FakeResponse(301, "http://x.test:1080/Acme-User/")
 
 
 def test_redirect_target_unreachable_salvages_301() -> None:
     scanner = Scanner(Options(threads=1, timeout=1), {}, {})
     session = _FakeSession()
     scanner._session = lambda: session  # type: ignore[assignment]
-    response, error, _attempts = scanner._request_get("https://x.test/Seepln-User")
+    response, error, _attempts = scanner._request_get("https://x.test/Acme-User")
     assert error == ""
     assert response is not None
     assert response.status_code == 301
-    assert response.headers["location"].endswith(":1080/Seepln-User/")
+    assert response.headers["location"].endswith(":1080/Acme-User/")
     assert False in session.calls, "必须用 no-follow 重取过"
     assert scanner._stats["redirect_unreachable"] == 1
 

@@ -210,7 +210,7 @@ def extract_from_script(text: str, base: str) -> tuple[set[str], set[str], set[s
         if re.search(r"[\\^$*+{}[\]|()]", path_only):
             continue
         # RG-BUG-016：PATH_RE 只要求"引号内以 / 开头"，压缩 JS 里
-        # `/0q/z` `/F7N` `/5zm` 这类模块名碎片会整片漏进接口列表（靶站实测 153/161 是假的）
+        # `/0q/z` `/F7N` `/5zm` 这类模块名碎片会整片漏进接口列表（实测 153/161 是假的）
         if not _looks_like_path_shape(raw):
             continue
         if url := normalize_url(raw, base):
@@ -248,7 +248,7 @@ ROOT_REL_RE = re.compile(
     re.IGNORECASE,
 )
 # RG-BUG-016：ROOT_REL_RE 只要求"引号内带斜杠且以字母数字开头"，于是压缩产物里
-# 大量非路径字符串被当接口上报（靶站实测 31/31 全是垃圾）。三类根因：
+# 大量非路径字符串被当接口上报（实测 31/31 全是垃圾）。三类根因：
 #   1. 模块名碎片   "0q/z" "4oU/" "wZ/5"     —— 短且大小写混杂
 #   2. CSS 数值     "3.6px/2px"              —— 前端 inline style 简写
 #   3. 日期格式     "MM/DD/YYYY" "YYYY/M/D"  —— 组件库的 format 常量
@@ -269,14 +269,14 @@ def _looks_like_path_shape(raw: str) -> bool:
 
     同时接受 `saleTest/mobileTest`（无前导斜杠）和 `/api/v1/user` 两种形态。
 
-    靶站实测的噪声形态（全部来自压缩 JS）：
+    实测的噪声形态（全部来自压缩 JS）：
       * 模块名碎片  `/0q/z` `/4O/9` `/5zm` `/GqU` `/b8u`
       * CSS 数值    `3.6px/2px`
       * 日期格式    `MM/DD/YYYY`
       * HTML rel 词 `prefetch/preload`
       * 拼接残渣    `cq/+`
 
-    同时必须保住真东西（换个站就丢过）：`/Seepln-User/` `/Glp/` `/Starbucks/`
+    同时必须保住真东西（换个站就丢过）：`/Acme-User/` `/Glp/` `/BrandCo/`
     `/Trident/4.0` `/jobClient/` —— 所以**不能**按"含大写就丢"这种粗暴规则判。
     """
     path_only = re.split(r"[?#]", raw, maxsplit=1)[0]
@@ -809,7 +809,7 @@ def extract_wrapper_calls(text: str) -> list[tuple[str, str, str, str, int]]:
         # RG-BUG-016：压缩后的 webpack require 函数（`n` / `l` / `t`）会被
         # extract_wrapper_definitions 误认成"把形参当 URL 的薄封装"，
         # 于是 `n("4/ic")` `n("GqU")` `n("b8u")` 这类模块加载全被当成接口
-        # （靶站实测 153 条假接口里绝大多数出自这里）。
+        # （实测 153 条假接口里绝大多数出自这里）。
         # 真正的 URL 参数要么带前导斜杠，要么是多段且有一段是正常目录名。
         if not path.startswith(("/", "./", "../")):
             _segs = [seg for seg in re.split(r"[?#]", path, maxsplit=1)[0].split("/") if seg]

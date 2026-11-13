@@ -1,7 +1,7 @@
 """RG-BUG-014 / 015 / 016：压缩产物噪声与正则越界的回归测试。
 
 三条缺陷都是**换站点验证时暴露**的 —— 在target-2/target-1 上完全看不出来，
-换到一个 UmiJS 压缩单文件靶站（target-4.example）后：
+换到一个 UmiJS 压缩单文件站点（target-4.example）后：
 
 * 172 个"接口"里 153 个是假的（模块名碎片、CSS 数值、日期格式）
 * 内网 IP 报出 `10.26.424.298`（末段 424 > 255）
@@ -32,14 +32,14 @@ class TestPathShapeHeuristic:
             # 真接口 / 真模块根（target-1 / hcm / hs 线上实际出现过）
             "/api/v1/common",
             "/auth/login",
-            "/Seepln-User/",
+            "/Acme-User/",
             "/Glp/",
-            "/Starbucks/",
+            "/BrandCo/",
             "/Trident/4.0",
             "/jobClient/",
             "/ufh/",
             "/DynamicForm/",
-            "/SeeplnFoundation/",
+            "/AcmeFoundation/",
             "/system/logonuser/org_tree.do",
             "/templates/index/hcmlogon.do;jsessionid=981725715D9ED906F8F26FC2392321F2",
             "/app.ts",
@@ -82,7 +82,7 @@ class TestMinifiedBundleNoise:
         'var a=n("4/ic"),b=n("GqU"),c=n("0q/z"),d=n("b8u"),e=n("xke");'
         'var css="3.6px/2px",fmt="MM/DD/YYYY",rel="prefetch/preload";'
         'var api="/api/v1/policy",login="/auth/login";'
-        'var app="/Seepln-User/",glp="/Glp/";'
+        'var app="/Acme-User/",glp="/Glp/";'
     )
 
     def test_wrapper_calls_ignore_webpack_module_ids(self) -> None:
@@ -100,7 +100,7 @@ class TestMinifiedBundleNoise:
         paths = {url.split("t.example", 1)[1] for url in endpoints}
         assert "/api/v1/policy" in paths
         assert "/auth/login" in paths
-        assert "/Seepln-User/" in paths
+        assert "/Acme-User/" in paths
         assert "/Glp/" in paths
         for junk in ("/4/ic", "/GqU", "/0q/z", "/b8u", "/xke", "3.6px/2px", "MM/DD/YYYY"):
             assert junk not in paths
@@ -124,7 +124,7 @@ class TestInternalIpOctetValidation:
         "text",
         [
             "10.28.1.165",
-            "10.187.7.59",
+            "10.20.30.40",
             "10.1.2.3",
             "192.168.91.185",
             "172.16.0.1",
@@ -139,7 +139,7 @@ class TestInternalIpOctetValidation:
     @pytest.mark.parametrize(
         "text",
         [
-            "10.26.424.298",   # 靶站实测误报
+            "10.26.424.298",   # 实测误报
             "10.999.1.1",
             "192.168.1.300",
             "172.32.1.1",      # 不在 172.16-31 私网段
@@ -371,7 +371,7 @@ def test_junk_and_doc_hosts_are_not_external_evidence(url: str) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "http://10.187.7.59/",
+        "http://10.20.30.40/",
         "http://10.30.64.180/app/",
         "http://usercenter-server.test.example.net/",
         "http://localhost:8080/api",

@@ -67,7 +67,7 @@ rotor-goddess <target> --fanout --fanout-max-hosts 8 --fanout-max-pages 40 \
 ### 关于 SPA 回退：`javascript_spa_fallback`
 
 很多站点对不存在的 `.js` 路径返回**首页 HTML**（状态码还是 200）。这类响应不是 JS，
-混进 `javascript_urls` 会把脚本数虚报——靶站实测 326 个 chunk 里 **202 个是回退 HTML**，
+混进 `javascript_urls` 会把脚本数虚报——实测 326 个 chunk 里 **202 个是回退 HTML**，
 真 JS 只有 124 个。
 
 现在它们被分离到 `javascript_spa_fallback`（**分离不删除**，仍列出供核对）。

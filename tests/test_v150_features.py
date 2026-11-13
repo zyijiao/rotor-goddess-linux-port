@@ -1,10 +1,10 @@
-"""v1.5.0 回归固化：把「靶站实测暴露出来的 5 类失真」各钉一条测试。
+"""v1.5.0 回归固化：把「实测暴露出来的 5 类失真」各钉一条测试。
 
 对应 TOOL-ISSUES.md 的 P1/P2/P3：
-  1. des_usage 把库文件 JSDoc `@example` 注释当业务加密（10.28.0.37 六条全误报）
+  1. des_usage 把库文件 JSDoc `@example` 注释当业务加密（实测 6 条全误报）
   2. des_usage 在加密库文件里命中库自身实现（应降级，不应删除）
-  3. 发现数按正则命中计数而非问题个数（aikefu 3 个问题报成 10 条）
-  4. 3xx 被误判成兜底页（10.28.0.37 的 302→/login 与 SPA 壳页混为一谈）
+  3. 发现数按正则命中计数而非问题个数（实测 3 个问题报成 10 条）
+  4. 3xx 被误判成兜底页（302→/login 与 SPA 壳页被混为一谈）
   5. 已知高危路径（wls-wsat / actuator / druid …）工具认得出却不认识含义
 """
 
@@ -50,7 +50,7 @@ class DesUsageCommentAwarenessTest(unittest.TestCase):
         self.assertEqual(_des_findings("http://t/static/app.js", text), [])
 
     def test_real_call_site_still_reported(self) -> None:
-        # aikefu 实测的真实调用点：必须保留，且是 strong / medium
+        # 实测的真实调用点：必须保留，且是 strong / medium
         text = "var decrypt = CryptoJS.AES.decrypt(word, key, {mode: CryptoJS.mode.ECB});"
         findings = _des_findings("http://t/static/js/app.js", text)
         self.assertEqual(len(findings), 1)
@@ -94,7 +94,7 @@ class FindingMergeTest(unittest.TestCase):
         self.assertEqual(merged[0].occurrences, 6)
 
     def test_value_bearing_kinds_never_merge(self) -> None:
-        # inskb 实测：同一个 index.js 里 4 个不同内网 IP = 4 条独立信息
+        # 实测：同一个 index.js 里 4 个不同内网 IP = 4 条独立信息
         raw = [
             Finding("internal_ip", "medium", "http://u/i.js", "10.16.55.112", "d"),
             Finding("internal_ip", "medium", "http://u/i.js", "10.28.0.136", "d"),
@@ -127,7 +127,7 @@ class CatchAllThreexxTest(unittest.TestCase):
         return report
 
     def test_redirect_is_never_catch_all(self) -> None:
-        # 10.28.0.37：/modules/* 全部 302 到 /login（0 字节），根页面同形态
+        # 实测：/modules/* 全部 302 到 /login（0 字节），根页面同形态
         candidate = DiscoveryCandidate(
             url="http://t/modules/x.js",
             score=70,

@@ -1,6 +1,6 @@
 """RG-TODO-002 回归：发现侧的库代码噪声（v1.3.9）。
 
-靶站（target-5 = Vue CLI SPA）实测 53 条发现里约 50 条是库代码噪声。
+某 Vue CLI SPA（target-5）实测 53 条发现里约 50 条是库代码噪声。
 本文件把每一条噪声的**原始 evidence 字符串**固化下来，防止以后又退回去。
 
 判定原则（与 ARCHITECTURE §2 原则 3 一致）：只看**证据形态**，不看站点内容——
@@ -210,7 +210,7 @@ def test_report_json_and_html_carry_low_signal(tmp_path: Path) -> None:
     assert "低信号 1" in page
 
 
-# ---------- 6. 靶站实测对账（真实数据，不是构造的）----------
+# ---------- 6. 实测对账（真实数据，不是构造的）----------
 
 
 def test_worst_case_site_shape() -> None:

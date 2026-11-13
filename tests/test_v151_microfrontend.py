@@ -1,7 +1,7 @@
 """RG-TODO-001a / 001c：微前端入口扇出 + SPA 回退分离。
 
 测试遵循仓库既有约定（见 tests/test_core.py）：
-* 主机名/路径用 uuid 随机化，**不硬编码任何真实靶站**
+* 主机名/路径用 uuid 随机化，**不硬编码任何真实站点**
 * 用本地 ThreadingHTTPServer 造场景，不依赖外网
 """
 
@@ -27,7 +27,7 @@ from rotor_goddess.scanner import Scanner
 
 
 def config_table(org: str, apps: tuple[str, ...] = ("alpha", "beta")) -> str:
-    """造一张与实测靶站同构的微前端配置表（键→环境→主机）。"""
+    """造一张与实测结构同构的微前端配置表（键→环境→主机）。"""
     parts = []
     for app in apps:
         parts.append(

@@ -144,7 +144,7 @@ VALUE_BEARING_FINDING_KINDS = frozenset(
 )
 
 # RG-1.5.0：客户端本地地址。前端 JS 里常出现 `http://127.0.0.1:9588/LongListen` 这类
-# 「本机 agent / 调试服务」地址，它不是被扫目标的接口（contract 实测混入 3 条）。
+# 「本机 agent / 调试服务」地址，它不是被扫目标的接口（实测混入 3 条）。
 CLIENT_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]"})
 
 
@@ -169,7 +169,7 @@ def merge_findings(findings: list[Finding]) -> list[Finding]:
     - **形态型 kind**（des_usage / source_map / login_surface …）：key 只含
       (kind, url)，命中次数记进 `occurrences`，证据片段并进 `evidence`。
 
-    实测依据：aikefu 同文件 6 种 CryptoJS 写法被算成 6 条发现，10.28.0.37 同样；
+    实测依据：同文件 6 种 CryptoJS 写法被算成 6 条发现，另两个站点同样；
     真实问题数只有 1 个。报告里的“发现数”必须反映问题，不是正则命中。
     """
     merged: dict[tuple[str, str, str], Finding] = {}
@@ -702,7 +702,7 @@ class Scanner:
                 target,
                 timeout=min(self.options.timeout, 10.0),
                 verify=self.options.verify_tls,
-                # 不跟随跳转：靶站正是先回 302 + deleteMe 再跳登录页，
+                # 不跟随跳转：目标正是先回 302 + deleteMe 再跳登录页，
                 # 跟随之后 `response.headers` 只剩最终 200 的头，指纹就丢了。
                 allow_redirects=False,
                 stream=True,
@@ -729,7 +729,7 @@ class Scanner:
 
         RG-1.5.0：新增 `retries` 覆盖。批量抓 JS 资产时用 0 ——
         重试是给"业务接口"用的容错，对"一堆静态脚本里某个卡死的地址"毫无价值，
-        却会把 8s 超时放大成 8+8+8≈25s（aikefu 实测：150 个脚本 × 该放大系数 → 13 分钟）。
+        却会把 8s 超时放大成 8+8+8≈25s（实测：150 个脚本 × 该放大系数 → 13 分钟）。
         """
         budget = MAX_REQUEST_RETRIES if retries is None else max(0, retries)
         if self.options.sleep:
@@ -784,7 +784,7 @@ class Scanner:
                             "响应含 WAF/防护设备指纹：拦截页不等于目标无内容",
                         )
                     )
-                # RG-1.5.0：Shiro-550 指纹（10.28.0.37 手工才发现，不该靠人）
+                # RG-1.5.0：Shiro-550 指纹（此前靠手工 curl 才发现，不该靠人）
                 shiro_finding = detect_shiro_rememberme(
                     {str(k).lower(): str(v) for k, v in response.headers.items()}
                 )
@@ -1314,7 +1314,7 @@ class Scanner:
         为什么要单独一个清单而不是直接删掉：
         * 回退 HTML 说明该路径**不存在**，但"探测过"这件事本身是证据；
         * 同一台主机的 SPA 回退有固定字节数，是判断"服务是否存在"的关键指纹
-          （靶站实测：19B = Go 服务不存在；1078/1067/1037/1040/601/1034B = 各子站 SPA；
+          （实测：19B = Go 服务不存在；1078/1067/1037/1040/601/1034B = 各子站 SPA；
           4034B = 主站首页）；
         * 与 `endpoints_catch_all` 一致，**分离不删除**。
 
@@ -1373,7 +1373,7 @@ class Scanner:
         for seed in seeds:
             enqueue(seed)
 
-        # RG-1.5.0：脚本资产阶段加两道保险，解决 aikefu「13 分钟扫不完」。
+        # RG-1.5.0：脚本资产阶段加两道保险，解决「13 分钟扫不完」。
         # 采样定位（faulthandler，25s 一次）：瓶颈在 `_scan_script_assets` 的 as_completed。
         # 成因是 8s 超时 × 3 次重试 × 批次数 × 扫描轮次 的乘算 ——
         # 单个卡死脚本 ≈ 25s，150 个脚本 / 12 线程 ≈ 13 批 ≈ 5 分钟，再乘 --scan 轮次。
@@ -1383,7 +1383,7 @@ class Scanner:
         # 单批超时 = 剩余总预算，而不是按批拍一个固定值。
         # 实测教训：`_adaptive_workers` 在该站因连接重置降到 base//3，
         # 12 个资产的批只能 4 并发跑 → 3 轮 × 8s ≈ 24s，固定 16s/32s 的批超时
-        # 会把它当成"卡死"整批丢掉（aikefu: 229 JS → 只剩 7 个页面、435 → 3 接口）。
+        # 会把它当成"卡死"整批丢掉（实测: 229 JS → 只剩 7 个页面、435 → 3 接口）。
         # 用"剩余预算"就没这个问题：批内再慢也只是把预算用掉，不会误杀正常响应。
         while queue and len(visited) < self.options.max_scripts:
             if time.monotonic() > deadline:
@@ -1422,7 +1422,7 @@ class Scanner:
                         if self._invalid_script_response(asset, page, body):
                             # RG-TODO-001c：入队时已进 javascript_urls，抓回来才发现是
                             # SPA 回退 HTML。必须把它从"真 JS 清单"挪到独立清单，
-                            # 否则 chunk 数虚报（靶站实测 326 vs 真实 124）。
+                            # 否则 chunk 数虚报（实测 326 vs 真实 124）。
                             self._demote_spa_fallback_script(report, asset, page, body)
                             continue
                         self._record_script_page(report, page, body)
@@ -2246,7 +2246,7 @@ class Scanner:
     def _append_known_risk_findings(report: ScanReport) -> None:
         """RG-1.5.0：把「路径本身即风险」的接口补进发现。
 
-        cmp.zsins.com 的 `/wls-wsat/CoordinatorPortType` 被工具**正确收录**，
+        某次扫描的 `/wls-wsat/CoordinatorPortType` 被工具**正确收录**，
         但发现数 0 —— 认得出路径却不认识含义，等于把判断成本全丢给使用者。
         这里只对**有状态证据**的 URL 报告：
           - 探针探过且状态是 2xx/3xx，或
@@ -2300,7 +2300,7 @@ class Scanner:
         未探测过的路径、401/403（认证墙）、405（方法不允许）一律保留 —— 它们是真接口。
 
         RG-1.5.0 两处收紧：
-          1. **3xx 判兜底必须靠"同一 Location"**。10.28.0.37 实测：22 条 `/modules/*`
+          1. **3xx 判兜底必须靠"同一 Location"**。实测：22 条 `/modules/*`
              全是 302 跳 `/login`、空 body —— 那是**重定向型兜底**，与 SPA 壳页是两件事。
              所以 3xx 只有 `uniform`（同摘要/同 Location ≥3 次）才算兜底；
              各自跳向不同地址的 3xx 是**真重定向**，必须留在接口清单里。
@@ -2314,7 +2314,7 @@ class Scanner:
                 catch_all.add(_url_identity(candidate.url))
                 continue
             # 「响应体等于 not-found 基线」这条只对 2xx 成立：3xx 的 body 通常为空，
-            # 空 == 空 会制造假匹配（10.28.0.37 的 302 就是这么被判成壳页的）。
+            # 空 == 空 会制造假匹配（实测的 302 就是这么被判成壳页的）。
             if candidate.status is not None and 300 <= int(candidate.status) < 400:
                 continue
             if not candidate.accepted and (candidate.error or "").strip() == "matches not-found baseline":
@@ -2457,7 +2457,7 @@ class Scanner:
         self._reset_stats()
         self._microfrontend_entries: list[microfrontend.MicroFrontendEntry] = []
         # RG-1.5.0：Shiro-550 指纹。被动检测几乎不可能触发 —— 服务端只在**收到无效
-        # rememberMe** 时才回 `deleteMe`。10.28.0.37 这条是手工 curl 才发现的，
+        # rememberMe** 时才回 `deleteMe`。这条是手工 curl 才发现的，
         # 工具应当自己发出这一次（单条 GET，带无效 cookie，无破坏性）。
         self._probe_shiro_fingerprint(report, normalized)
         queue: list[tuple[str, int]] = [(normalized, 0)]
@@ -2652,7 +2652,7 @@ class Scanner:
         self._append_known_risk_findings(report)
         # RG-1.5.0：按 kind 语义去重。
         # 以前 key 含 evidence，于是「同一文件里 AES.encrypt/AES.decrypt/DES.encrypt…」
-        # 被算成 6 条发现（aikefu、10.28.0.37 都实测到），"发现数"虚高 3–6 倍。
+        # 被算成 6 条发现（多个站点都实测到），"发现数"虚高 3–6 倍。
         # 但 internal_ip 这类**带具体取值**的不能合并：同文件 4 个不同内网 IP 是 4 条信息。
         unique_findings = merge_findings(report.findings)
         report.findings, report.findings_low_signal = self._split_findings(unique_findings)

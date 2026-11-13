@@ -31,7 +31,7 @@ class Options:
     custom_base: str | None = None
     # RG-TODO-001a：微前端入口扇出（默认关闭 = 与 v1.5.0 行为一致）
     #
-    # 靶站实测：主 bundle 里有一张 7 应用 × 4 环境 = 28 入口的配置表。
+    # 实测：主 bundle 里有一张 7 应用 × 4 环境 = 28 入口的配置表。
     # 每个子应用是独立前端 + 独立 bundle + 独立 API 面，不扇出就够不着那 6×1.2MB 代码。
     #
     # 但 ARCHITECTURE 原则 1 写明「JS 里出现的外域不得自动请求」，所以这里做成
@@ -179,7 +179,7 @@ class ScanReport:
     discovered_urls: list[str] = field(default_factory=list)
     javascript_urls: list[str] = field(default_factory=list)
     # RG-TODO-001c：入队时以为是 JS、抓回来发现是 SPA 回退 HTML 的资产。
-    # 靶站实测 326 个 webpack chunk 里 202 个是 `<!DOCTYPE html>`（同一份首页），
+    # 实测 326 个 webpack chunk 里 202 个是 `<!DOCTYPE html>`（同一份首页），
     # 真 JS 只有 124 个 —— 不加这道分离，chunk 数会虚报 2.6 倍，
     # 下游"每个 chunk 都扫过了"的结论跟着一起虚。
     # 与 endpoints_catch_all 同一原则：**分离不删除**，仍然列出来供人工核对。

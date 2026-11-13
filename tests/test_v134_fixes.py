@@ -47,7 +47,7 @@ class _Resp:
 def test_decode_body_handles_legacy_cjk_encodings(
     label: str, raw: bytes, content_type: str, must_contain: str
 ) -> None:
-    """靶站实测：text/javascript 无 charset 时 requests 给 ISO-8859-1，
+    """实测：text/javascript 无 charset 时 requests 给 ISO-8859-1，
     latin-1 能解任意字节 → 中文全成 `ÇëÌîÐ´ÐÂÃÜÂë`。"""
     text = Scanner._decode_body(raw, _Resp(content_type))  # type: ignore[arg-type]
     assert must_contain in text, f"{label}: {text[:80]!r}"
@@ -216,7 +216,7 @@ def _wall_result() -> ProbeResult:
 
 
 def test_auth_walled_paths_are_kept_not_dropped() -> None:
-    """靶站实测：≥3 个受保护 .do 都返登录页，以前被当壳页全扔掉。"""
+    """实测：≥3 个受保护 .do 都返登录页，以前被当壳页全扔掉。"""
     scanner = Scanner(Options(threads=1), {}, {})
     scanner._probe_value = lambda url: _wall_result()  # type: ignore[assignment]
     baseline = ProbeResult(status=404, length=50, digest="404-digest", attempts=1)

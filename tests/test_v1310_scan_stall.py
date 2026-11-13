@@ -1,7 +1,7 @@
 """v1.3.10 回归：SOAP 探测把扫描拖死（RG-BUG-023）／`--dynamic` 找不到浏览器（RG-BUG-024）。
 
-实测背景（aml.zsins.com，2026-10-23）：
-该站点把所有未知路径 302 到 ``http://aml.zsins.com/login.jsp``，而 **80 端口不回包**。
+实测背景：
+目标把所有未知路径 302 到 ``http://target.example/login.jsp``，而 **80 端口不回包**。
 旧实现里 ``_probe_soap`` 的每个根路径候选都会跟随这个 302 → 一次吃满 connect 超时，
 再叠加 ``MAX_REQUEST_RETRIES``；``MAX_SOAP_ROOTS=28`` 个候选 × 45 秒 ≈ **21 分钟**
 无任何产物（py-spy 抓栈死在 `sock.connect`，12 个 socket 卡在 CLOSE-WAIT）。
