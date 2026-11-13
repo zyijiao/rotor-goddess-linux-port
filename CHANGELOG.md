@@ -38,10 +38,17 @@
 | 1.3.9 | ✅ | ✅ `27bab6d` | ✅ | 发现侧信噪比 + wheel 短名 |
 | 1.3.10 | ✅ | ❌ | ❌ | 302 黑洞拖死 + `--dynamic` 浏览器兜底（`d28ebff`，已推送但**未打 tag、未发版**） |
 | 1.4.x | ❌ 跳过 | ❌ | ❌ | 无改动，不占号（版本规则允许跳段；见下方说明） |
-| 1.5.0 | ✅ | ✅ `v1.5.0` | ✅ **Latest** | 报告可信度五连；wheel `rotor_goddess_linux-1.5.0-py3-none-linux_x86_64.whl` |
+| 1.5.0 | ✅ | ✅ `v1.5.0` | ✅ | 报告可信度五连；wheel `rotor_goddess_linux-1.5.0-py3-none-linux_x86_64.whl` |
+| 1.5.1 | ✅ | ✅ `v1.5.1` | ✅ | 微前端入口解析 + SPA 回退分离（tag 在 `release/1.5.1` 分支上，见下方说明） |
+| 1.5.2 | ✅ | ✅ `v1.5.2` | ✅ **Latest** | 扇出真的下场扫；wheel `rotor_goddess_linux-1.5.2-py3-none-linux_x86_64.whl` |
 
 > 教训 1：CHANGELOG 里写了版本号，代码里却没这个版本号 —— 这样的版本永远打不了 tag，
 > 后来的人也无法从 `git log` 定位「这一版到底改了哪些文件」。**版本号必须与 `__init__.py` 同步落地。**
+>
+> 教训 3：**1.5.1 的 tag 在 `release/1.5.1` 分支上，不在 master**。
+> 原因：1.5.1 的代码提交之后紧跟着 1.5.2 的改动，master 上再放 1.5.1 的 wheel 会导致
+> 「wheel 版本号 1.5.1 ≠ 该 commit 的 `__version__` 1.5.2」自相矛盾。
+> 因此 1.5.1 走独立发布分支，tag 指向「加入 wheel 的那个 commit」，与历史惯例一致。
 >
 > 教训 2：**tag ≠ Release**。发版是 `commit → tag → push → gh release create`（带 wheel 附件），
 > 少最后一步，用户看到的"最新版"就还是上一版。
