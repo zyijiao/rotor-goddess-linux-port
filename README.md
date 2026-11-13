@@ -222,31 +222,36 @@ rotor-goddess --version   # 读的是 rotor_goddess/__init__.py 的 __version__
 ### 发版流程
 
 ```bash
-# 1. 改版本号（两处）
-#    pyproject.toml       version = "1.3.9"
-#    rotor_goddess/__init__.py   __version__ = "1.3.9"
+# 1. 改版本号（两处，必须同步）
+#    pyproject.toml              version = "1.5.4"
+#    rotor_goddess/__init__.py   __version__ = "1.5.4"
 
 # 2. 更新 CHANGELOG.md（一条 ≤6 行），状态变化同步 STATUS.md
 
-# 3. 测试 + 构建（构建只走脚本，别手敲 pip wheel —— 原因见下）
+# 3. 测试 + 构建（构建只走脚本，别手敲 pip wheel / -m build —— 原因见 build-wheel.sh 开头）
 pytest
-RG_PYTHON=/home/kali/venv/bin/python bash build-wheel.sh    # 产出 dist139/*.whl
+RG_PYTHON=/home/kali/.venv/bin/python bash build-wheel.sh   # 自动产出 dist154/*.whl（短名）
 
 # 4. 提交 + 打 tag
 git add -A && git commit -m "..."
-git tag -a v1.3.9 -m "..."
-git push origin master --tags
+git tag -a v1.5.4 -m "..."
 
-# 5. 发布（wheel 作为 Release 附件）—— 这一步不能省！
-#    只 push tag 的话，Releases 页面不会变，显示的最新版还是上一版（v1.3.9 踩过）
-gh release create v1.3.9 dist139/*.whl --title "rotor-goddess: v1.3.9" --notes-file /tmp/rel.md --latest
+# 5. push（网络不稳时需重试，见下）
+git push origin master
+git push origin v1.5.4
 
-# 6. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
-git rm -r dist138
+# 6. 发布（wheel 作为 Release 附件）—— 这一步不能省！
+#    只 push tag 的话 Releases 页面不会变，显示的最新版还是上一版（v1.3.9 踩过）
+gh release create v1.5.4 --title "v1.5.4 — ..." \
+    --notes-file /tmp/rel.md dist154/*.whl --latest
+
+# 7. 删除上一版的 dist 目录（附件已在 Release 里，无需留在仓库）
+git rm -r dist153
 ```
 
-> **仓库只保留当前版本的构建产物。** 历史 wheel 一律看 GitHub Releases，
-> 不要在仓库里堆积 `dist10/ dist11/ dist12/ …`。
+> **仓库只保留「当前版本」一个 dist 目录。**
+> 历史 wheel 一律看 GitHub Releases；tag 也是快照，老 wheel 仍在对应 tag 里。
+> 不要在仓库里堆积 `dist150/ dist152/ dist153/ …` —— v1.5.3 时清过一次。
 
 ### wheel 文件名为什么长，以及怎么才能短
 
