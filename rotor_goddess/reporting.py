@@ -153,22 +153,6 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         if mf.get("by_app")
         else ""
     )
-    fanout_rows = "\n".join(
-        f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.fanout_targets
-    )
-    skipped_rows = "\n".join(
-        f"<tr><td>{html.escape(item)}</td></tr>" for item in report.fanout_skipped
-    )
-    fanout_section = (
-        "<h2>扇出结果（RG-TODO-001a）</h2>"
-        f"<h3>实际扇出目标 {len(report.fanout_targets)} 台</h3>"
-        f"<table><thead><tr><th>URL</th></tr></thead><tbody>{fanout_rows}</tbody></table>"
-        f"{fanout_result_section}"
-        f"<h3>未扇出 {len(report.fanout_skipped)} 条（含原因）</h3>"
-        f"<table><thead><tr><th>主机（原因）</th></tr></thead><tbody>{skipped_rows}</tbody></table>"
-        if report.fanout_targets or report.fanout_skipped
-        else ""
-    )
     fanout_result_rows = "\n".join(
         "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
             html.escape(str(item.get("host", ""))),
@@ -188,6 +172,22 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         "<th>发现</th><th>耗时(s)</th></tr></thead><tbody>"
         f"{fanout_result_rows}</tbody></table>"
         if report.fanout_results
+        else ""
+    )
+    fanout_rows = "\n".join(
+        f"<tr><td><code>{html.escape(url)}</code></td></tr>" for url in report.fanout_targets
+    )
+    skipped_rows = "\n".join(
+        f"<tr><td>{html.escape(item)}</td></tr>" for item in report.fanout_skipped
+    )
+    fanout_section = (
+        "<h2>扇出结果（RG-TODO-001a）</h2>"
+        f"<h3>实际扇出目标 {len(report.fanout_targets)} 台</h3>"
+        f"<table><thead><tr><th>URL</th></tr></thead><tbody>{fanout_rows}</tbody></table>"
+        f"{fanout_result_section}"
+        f"<h3>未扇出 {len(report.fanout_skipped)} 条（含原因）</h3>"
+        f"<table><thead><tr><th>主机（原因）</th></tr></thead><tbody>{skipped_rows}</tbody></table>"
+        if report.fanout_targets or report.fanout_skipped
         else ""
     )
     spa_rows = "\n".join(

@@ -26,7 +26,7 @@
 UmiJS / single-spa / qiankun 这类架构的主 bundle 里常有一张部署清单：
 
 ```javascript
-{"zat-tulips-product-ui":{
+{"app-product-ui":{
    local:"//app-product.dev.example.com",
    sit:  "//app-product.sit.example.com",
    prd:  "//app-product.example.com"}, ...}
@@ -45,9 +45,10 @@ rotor-goddess <target> --fanout --fanout-max-hosts 8 --fanout-max-pages 40 \
 **扇出会真的去扫**（v1.5.2）：每台子站起独立 Scanner、独立预算，子站页面不并入主
 `pages`，子站也不再二次扇出。逐子站结果看 `fanout_results`。
 
-实测价值（hs.zsins.com）：不开扇出接口 8 条；开扇出后 **103 条（12.9 倍）**，
-其中 `zsins-property-endo-ui` 一个子站就贡献 70 条。子站有独立 API 面
-（`/api/v1/claim` 等在子站返回 `200/54B {"status":401}`），主站扫描结构性够不着。
+实测价值：某企业级微前端站不开扇出时接口 8 条，开扇出后 **103 条（12.9 倍）**，
+其中单个子站最多贡献 70 条。子站有**独立的 API 面**（`/api/v1/<domain>` 返回
+`200/54B {"status":401}`，与主站同形态），主站网关只放行特定前缀，
+**结构性够不着**子站的其他前缀 —— 这正是扇出的意义。
 
 三重闸门（缺一不扇出）：
 

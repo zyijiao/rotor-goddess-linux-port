@@ -2,18 +2,18 @@
 
 ## 为什么需要这个模块
 
-实测（2026-11 财产险 SPA 靶站）：主 bundle 里有一张硬编码的配置表
+这类架构的主 bundle 里常带一张硬编码的部署清单，形如
 
-    {"zat-tulips-product-ui":{
-        local:"//zsins-property-product-ui.hs.dev.zsins.com",
-        dev:  "//zsins-property-product-ui.hs.dev.zsins.com",
-        sit:  "//zsins-property-product-ui.hs.sit.zsins.com",
-        uat:  "//zsins-property-product-ui.hs.uat.zsins.com",
-        prd:  "//zsins-property-product-ui.hs.zsins.com"}, ...}
+    {"app-product-ui":{
+        local:"//app-product.dev.example.com",
+        dev:  "//app-product.dev.example.com",
+        sit:  "//app-product.sit.example.com",
+        uat:  "//app-product.uat.example.com",
+        prd:  "//app-product.example.com"}, ...}
 
-7 个子应用 × 4 环境 = 28 个入口。每个子应用是**独立前端、独立 bundle、独立 API 面**。
-v1.3.8 / v1.3.9 已能把这 28 条收进 `external_evidence`，但**一条都不当扫描种子**，
-于是主 bundle 之后那 6 × 1.2MB 代码和其中几百个接口全部够不着。
+N 个子应用 × M 个环境 = N×M 个入口。每个子应用是**独立前端、独立 bundle、独立 API 面**。
+此前的版本已能把这类主机收进 `external_evidence`，但**一条都不当扫描种子**，
+于是主 bundle 之后那几 MB 功能面代码和其中几百个接口全部够不着。
 
 ## 设计约束（对应 ARCHITECTURE 原则 1）
 

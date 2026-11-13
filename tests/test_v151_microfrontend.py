@@ -104,8 +104,8 @@ class FanoutGateTests(unittest.TestCase):
         self.assertTrue(same_org(f"x.y.{org}", f"main.{org}"))
 
     def test_same_org_rejects_foreign_domain(self) -> None:
-        """实测靶站：ssoUrl 指向 za-tech.net，与 zsins.com 不同组织，必须不跟。"""
-        self.assertFalse(same_org("usercenter.test.za-tech.net", "hs.example.com"))
+        """跨组织必须不跟（SSO/用户中心常部署在完全不同的域下）。"""
+        self.assertFalse(same_org("sso.vendor-example.net", "app.example.com"))
 
     def test_registrable_domain_keeps_last_two_labels(self) -> None:
         self.assertEqual(registrable_domain("a.b.c.example.com"), "example.com")
@@ -425,3 +425,65 @@ def _local_fanout_targets(port: int, count: int = 2):
         )
         for index in range(count)
     ]
+
+
+class HtmlReportRenderTests(unittest.TestCase):
+    """HTML 报告必须能渲染出所有新增板块。
+
+    背景：v1.5.2 曾因 `fanout_result_section` 定义在使用之后而抛
+    UnboundLocalError —— 443 个测试全过却没发现，因为**没有任何测试
+    真的调用过 write_report()**。这个类补上那个盲区。
+    """
+
+    def test_html_renders_all_new_sections(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from rotor_goddess.microfrontend import extract_entries
+        from rotor_goddess.models import ScanReport
+        from rotor_goddess.reporting import write_report
+
+        report = ScanReport(target="http://target.example/", started_utc="", tool_version="test")
+        org = f"render-{uuid4().hex[:8]}.com"
+        entries = extract_entries(config_table(org))
+        from rotor_goddess.microfrontend import summarize
+
+        report.micro_frontends = {**summarize(entries), "enabled": True, "target_host": f"main.{org}"}
+        report.fanout_targets = [f"http://alpha.{org}/"]
+        report.fanout_skipped = [f"beta.{org} (different organisation)"]
+        report.fanout_results = [
+            {"host": f"alpha.{org}", "url": f"http://alpha.{org}/", "pages": 3,
+             "endpoints": 12, "javascript": 2, "findings": 1, "entry_status": "ok", "seconds": 4.5}
+        ]
+        report.javascript_urls = ["http://target.example/umi.js"]
+        report.javascript_spa_fallback = ["http://target.example/chunk.js"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path, html_path = write_report(report, Path(tmp))
+            self.assertTrue(Path(json_path).exists())
+            self.assertTrue(Path(html_path).exists())
+            html = Path(html_path).read_text(encoding="utf-8")
+
+        # 三个新板块都要出现
+        self.assertIn("微前端入口", html)
+        self.assertIn("扇出结果", html)
+        self.assertIn("扇出子站扫描摘要", html)
+        self.assertIn("SPA 回退 HTML", html)
+        # 扇出摘要里的数字要真的渲染出来（子站主机名 + 接口数）
+        self.assertIn(f"alpha.{org}", html)
+        self.assertIn("<td>12</td>", html)
+
+    def test_html_renders_with_no_fanout_data(self) -> None:
+        """默认（不扇出）时也不能崩——这是最常见的路径。"""
+        import tempfile
+        from pathlib import Path
+
+        from rotor_goddess.models import ScanReport
+        from rotor_goddess.reporting import write_report
+
+        report = ScanReport(target="http://empty.example/", started_utc="", tool_version="test")
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path, html_path = write_report(report, Path(tmp))
+            self.assertTrue(Path(html_path).exists())
+            html = Path(html_path).read_text(encoding="utf-8")
+        self.assertNotIn("扇出子站扫描摘要", html)  # 没数据就不渲染该板块

@@ -39,7 +39,7 @@
 | 闸门 | 实现 |
 |---|---|
 | 用户显式开启 | `Options.fanout`（CLI `--fanout`），**默认 False** |
-| 白名单 | `same_org()`：末两级域名必须与目标一致（`za-tech.net` 这类外部 SSO 域一律拒绝） |
+| 白名单 | `same_org()`：末两级域名必须与目标一致（外部 SSO / 用户中心域一律拒绝） |
 | 独立预算 | `--fanout-max-hosts`（主机数）+ `--fanout-max-pages`（每主机页数）+ `--fanout-time-budget`（总秒数），不占 `--max-pages` |
 
 **扇出的执行模型（v1.5.2）**：每台子站起**独立 Scanner**，三个隔离必须保持：
