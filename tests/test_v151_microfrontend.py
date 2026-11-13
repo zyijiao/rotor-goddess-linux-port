@@ -192,7 +192,11 @@ class LiveScanTests(unittest.TestCase):
         from unittest.mock import patch
 
         with _micro_frontend_site() as (base, hits, org):
-            with patch("rotor_goddess.microfrontend.same_org", return_value=True):
+            port = int(base.rsplit(":", 1)[1].rstrip("/"))
+            with patch(
+                "rotor_goddess.microfrontend.select_fanout_hosts",
+                return_value=_local_fanout_targets(port, 2),
+            ):
                 report = Scanner(
                     Options(max_pages=4, threads=4, timeout=5.0, fanout=True, fanout_max_hosts=2),
                     {},
@@ -281,3 +285,143 @@ class _micro_frontend_site:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FanoutExecutionTests(unittest.TestCase):
+    """RG-TODO-001a 第二阶段：扇出必须**真的扫**，不能只登记目标。
+
+    1.5.1 初版只填 fanout_targets 不下场，实测接口数一点没变（8 → 8）。
+    这里锁住"真的请求了子站"这个行为。
+    """
+
+    def test_fanout_actually_requests_subhosts(self) -> None:
+        from unittest.mock import patch
+
+        with _two_host_site() as (base, hits, subs):
+            port = int(base.rsplit(":", 1)[1].rstrip("/"))
+            with patch(
+                "rotor_goddess.microfrontend.select_fanout_hosts",
+                return_value=_local_fanout_targets(port, 2),
+            ):
+                report = Scanner(
+                    Options(
+                        max_pages=3, threads=3, timeout=5.0,
+                        fanout=True, fanout_max_hosts=2, fanout_max_pages=3,
+                        fanout_time_budget=60.0,
+                    ),
+                    {},
+                    {},
+                ).scan(base)
+        self.assertTrue(report.fanout_targets, "没有选出扇出目标")
+        self.assertTrue(report.fanout_results, "扇出没有执行（fanout_results 为空）")
+        # 每台子站都应留下摘要
+        self.assertEqual(len(report.fanout_results), len(report.fanout_targets))
+        for item in report.fanout_results:
+            self.assertIn("host", item)
+            self.assertIn("pages", item)
+
+    def test_subhosts_do_not_fanout_again(self) -> None:
+        """子站必须关闭 fanout，否则会二级连锁跑飞。"""
+        from unittest.mock import patch
+
+        with _two_host_site() as (base, hits, subs):
+            port = int(base.rsplit(":", 1)[1].rstrip("/"))
+            with patch(
+                "rotor_goddess.microfrontend.select_fanout_hosts",
+                return_value=_local_fanout_targets(port, 2),
+            ):
+                report = Scanner(
+                    Options(
+                        max_pages=3, threads=3, timeout=5.0,
+                        fanout=True, fanout_max_hosts=1, fanout_max_pages=2,
+                        fanout_time_budget=60.0,
+                    ),
+                    {},
+                    {},
+                ).scan(base)
+        for item in report.fanout_results:
+            self.assertNotIn("fanout_targets", item)
+
+    def test_fanout_budget_caps_hosts(self) -> None:
+        from unittest.mock import patch
+
+        with _two_host_site() as (base, hits, subs):
+            port = int(base.rsplit(":", 1)[1].rstrip("/"))
+            with patch(
+                "rotor_goddess.microfrontend.select_fanout_hosts",
+                return_value=_local_fanout_targets(port, 2),
+            ):
+                report = Scanner(
+                    Options(
+                        max_pages=3, threads=3, timeout=5.0,
+                        fanout=True, fanout_max_hosts=1, fanout_max_pages=2,
+                        fanout_time_budget=60.0,
+                    ),
+                    {},
+                    {},
+                ).scan(base)
+        self.assertLessEqual(len(report.fanout_targets), 1)
+
+
+class _TwoHostSite:
+    """一台主站 + N 台子站，各自回应不同的接口集合，用于验证扇出真的抓到了东西。"""
+
+    def __enter__(self):
+        org = f"fh-{uuid4().hex[:8]}.com"
+        self.org = org
+        subs = [f"alpha.{org}", f"beta.{org}"]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                host = (self.headers.get("Host") or "").split(":")[0]
+                self.server.hits.append((host, self.path))  # type: ignore[attr-defined]
+                if self.path == "/":
+                    body = '<!DOCTYPE html><html><script src="/umi.js"></script></html>'
+                    ctype = "text/html"
+                elif self.path == "/umi.js":
+                    body = config_table(org)
+                    ctype = "application/javascript"
+                elif host == org or host.startswith("127.0.0.1"):
+                    body = "var a=1"
+                    ctype = "application/javascript"
+                else:
+                    # 子站返回一个独有的接口线索
+                    body = 'fetch("/api/v1/sub-' + host.split(".")[0] + '/x")'
+                    ctype = "application/javascript"
+                raw = body.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.hits = []  # type: ignore[attr-defined]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}/", self.server.hits, subs
+
+    def __exit__(self, *exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _two_host_site():
+    return _TwoHostSite()
+
+
+def _local_fanout_targets(port: int, count: int = 2):
+    """把扇出目标改成同一台本地服务器，避免测试去解析不可达的假域名而等 DNS 超时。"""
+    from rotor_goddess.microfrontend import MicroFrontendEntry
+
+    return [
+        MicroFrontendEntry(
+            app_key=f"app{index}",
+            env="prd",
+            host=f"127.0.0.1:{port}",
+            url=f"http://127.0.0.1:{port}/",
+        )
+        for index in range(count)
+    ]

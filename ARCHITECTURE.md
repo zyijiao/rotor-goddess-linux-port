@@ -3,7 +3,7 @@
 > 面向维护者。描述**工具是什么、怎么组织、什么不能做**。
 > 「还欠什么」见 [`STATUS.md`](STATUS.md)；「每个版本改了什么」见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本：`1.5.1`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：`1.5.2`。版本流水与 tag 对照见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -40,7 +40,17 @@
 |---|---|
 | 用户显式开启 | `Options.fanout`（CLI `--fanout`），**默认 False** |
 | 白名单 | `same_org()`：末两级域名必须与目标一致（`za-tech.net` 这类外部 SSO 域一律拒绝） |
-| 独立预算 | `--fanout-max-hosts`（主机数）+ `--fanout-max-pages`（每主机页数），不占 `--max-pages` |
+| 独立预算 | `--fanout-max-hosts`（主机数）+ `--fanout-max-pages`（每主机页数）+ `--fanout-time-budget`（总秒数），不占 `--max-pages` |
+
+**扇出的执行模型（v1.5.2）**：每台子站起**独立 Scanner**，三个隔离必须保持：
+
+1. **预算隔离** —— 子站用自己的 `fanout_max_pages`，绝不共用 `--max-pages`，
+   否则子站会挤掉主目标的页面配额
+2. **不递归** —— 子站 `fanout=False`，禁止二级扇出（防连锁跑飞）
+3. **画像隔离** —— 子站页面**不并入**主 `pages`，只在 `fanout_results` 留摘要、
+   接口/发现/JS 汇总到主报告。混进去会让主目标的画像被子站污染
+
+子站任何异常只记 `errors`，不中断主扫描。
 
 默认关闭时，JS 里的微前端入口**只进 `external_evidence` / `micro_frontends`，零请求**。
 被闸门拒掉的每一条都必须写进 `fanout_skipped` 并注明原因（`fanout disabled` /

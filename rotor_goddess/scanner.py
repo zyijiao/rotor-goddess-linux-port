@@ -1491,6 +1491,66 @@ class Scanner:
         report.fanout_targets = sorted({entry.url for entry in selected})
         report.fanout_skipped = sorted(set(skipped))
 
+    def _run_fanout(self, report: ScanReport) -> None:
+        """RG-TODO-001a：真的去扫扇出目标（v1.5.0 起只有登记、没有执行）。
+
+        设计要点：
+        * **每个子主机独立 Scanner + 独立预算**，绝不共用 `--max-pages`，
+          否则子站会挤掉主目标的页面配额；
+        * 子站的 `fanout=False`，**不允许二级扇出**（防连锁、防跑飞）；
+        * 结果只做**汇总**（接口/发现/JS 挂到主报告 + 逐主机摘要），
+          不把子站页面混进主 `pages`，否则主目标的画像会被污染；
+        * 任何子站失败只记 `errors`，不影响主报告。
+        """
+        if not self.options.fanout or not report.fanout_targets:
+            return
+        deadline = time.monotonic() + max(10.0, float(self.options.fanout_time_budget))
+        results: list[dict] = []
+        for url in report.fanout_targets:
+            if time.monotonic() > deadline:
+                report.errors.append(
+                    f"fanout budget exhausted: 剩余 {len(report.fanout_targets) - len(results)} 台未扫"
+                    f"（--fanout-time-budget={self.options.fanout_time_budget}s）"
+                )
+                break
+            host = urlsplit(url).hostname or url
+            sub_options = replace(
+                self.options,
+                max_pages=max(1, int(self.options.fanout_max_pages)),
+                # 子站不再扇出：防二级连锁
+                fanout=False,
+                # 子站不需要再跑动态/AI，避免预算爆掉
+                dynamic=False,
+                ai=False,
+            )
+            started = time.monotonic()
+            try:
+                sub_scanner = Scanner(sub_options, self.headers, self.settings)
+                sub_report = sub_scanner.scan(url)
+            except Exception as exc:  # 子站任何异常都不该拖垮主扫描
+                report.errors.append(f"fanout {host}: {type(exc).__name__}: {exc}")
+                results.append({"host": host, "url": url, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            elapsed = round(time.monotonic() - started, 2)
+            summary = {
+                "host": host,
+                "url": url,
+                "pages": len(sub_report.pages),
+                "endpoints": len(sub_report.endpoints),
+                "javascript": len(sub_report.javascript_urls),
+                "findings": len(sub_report.findings),
+                "entry_status": sub_report.entry_status,
+                "seconds": elapsed,
+            }
+            results.append(summary)
+            # 汇总：子站接口/发现/JS 并入主报告（去重交给下游 sorted(set())）
+            report.endpoints.extend(sub_report.endpoints)
+            report.findings.extend(sub_report.findings)
+            report.javascript_urls.extend(sub_report.javascript_urls)
+            report.external_evidence.extend(sub_report.external_evidence)
+            report.errors.extend(f"fanout {host}: {item}" for item in sub_report.errors)
+        report.fanout_results = results
+
     @staticmethod
     def _has_discovery_seed(report: ScanReport) -> bool:
         if report.runtime_evidence or report.runtime_routes:
@@ -2531,6 +2591,8 @@ class Scanner:
         # RG-TODO-001a：从已抓到的 JS 页面里解析微前端入口表。
         # 纯静态、零请求；是否扇出由 Options.fanout 三重闸门决定。
         self._resolve_micro_frontends(report, root_host)
+        # RG-TODO-001a：真的去扫扇出目标（默认不开，只有 --fanout 才走到这里）
+        self._run_fanout(report)
         # post11: 收集 JS/页面中出现的外域与内网主机证据（只标注，不自动扫描）
         external_seen: set[str] = set()
         for page in report.pages:

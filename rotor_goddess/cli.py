@@ -107,6 +107,12 @@ def parser() -> argparse.ArgumentParser:
         default=40,
         help="pages allowed per fanned-out host (independent of --max-pages)",
     )
+    result.add_argument(
+        "--fanout-time-budget",
+        type=float,
+        default=300.0,
+        help="total seconds allowed for the fan-out phase across all sub-hosts",
+    )
     result.add_argument("--settings", type=Path, default=data_root / "settings.txt")
     result.add_argument("--headers", type=Path, default=data_root / "headers.txt")
     result.add_argument("--output", type=Path, default=Path("RotorGoddess-output"))
@@ -192,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             fanout=bool(args.fanout),
             fanout_max_hosts=max(0, int(args.fanout_max_hosts)),
             fanout_max_pages=max(1, int(args.fanout_max_pages)),
+            fanout_time_budget=max(10.0, float(args.fanout_time_budget)),
         )
         print(f"[*] 扫描目标: {target} depth={options.depth} threads={options.threads}")
         try:

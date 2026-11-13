@@ -163,9 +163,31 @@ def write_report(report: ScanReport, output_root: Path) -> tuple[Path, Path]:
         "<h2>扇出结果（RG-TODO-001a）</h2>"
         f"<h3>实际扇出目标 {len(report.fanout_targets)} 台</h3>"
         f"<table><thead><tr><th>URL</th></tr></thead><tbody>{fanout_rows}</tbody></table>"
+        f"{fanout_result_section}"
         f"<h3>未扇出 {len(report.fanout_skipped)} 条（含原因）</h3>"
         f"<table><thead><tr><th>主机（原因）</th></tr></thead><tbody>{skipped_rows}</tbody></table>"
         if report.fanout_targets or report.fanout_skipped
+        else ""
+    )
+    fanout_result_rows = "\n".join(
+        "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            html.escape(str(item.get("host", ""))),
+            html.escape(str(item.get("pages", ""))),
+            html.escape(str(item.get("endpoints", ""))),
+            html.escape(str(item.get("javascript", ""))),
+            html.escape(str(item.get("findings", ""))),
+            html.escape(str(item.get("seconds", ""))),
+        )
+        for item in report.fanout_results
+    )
+    fanout_result_section = (
+        "<h3>扇出子站扫描摘要（RG-TODO-001a 执行结果）</h3>"
+        "<p>每个子站用<b>独立 Scanner + 独立预算</b>扫描；子站页面不计入主目标 <code>pages</code>。"
+        "子站不再二次扇出。</p>"
+        "<table><thead><tr><th>子站</th><th>页面</th><th>接口</th><th>JS</th>"
+        "<th>发现</th><th>耗时(s)</th></tr></thead><tbody>"
+        f"{fanout_result_rows}</tbody></table>"
+        if report.fanout_results
         else ""
     )
     spa_rows = "\n".join(

@@ -40,6 +40,8 @@ class Options:
     fanout: bool = False
     fanout_max_hosts: int = 8
     fanout_max_pages: int = 40
+    # 扇出阶段总预算（秒）。子站独立但共用这个总闸，防止 6 台子站把扫描拖到几十分钟。
+    fanout_time_budget: float = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +206,9 @@ class ScanReport:
     micro_frontends: dict[str, Any] = field(default_factory=dict)
     fanout_targets: list[str] = field(default_factory=list)
     fanout_skipped: list[str] = field(default_factory=list)
+    # 每个扇出子站的扫描摘要（页数/接口/发现/耗时）。子站页面不混进主 pages，
+    # 避免主目标的画像被子站污染。
+    fanout_results: list[dict[str, Any]] = field(default_factory=list)
     waf: list[str] = field(default_factory=list)  # v1.3.1: WAF 指纹（雷池/Cloudflare/安全狗等）
     request_stats: dict[str, int] = field(default_factory=dict)  # v1.3.1: 请求/重试/重置次数
 
